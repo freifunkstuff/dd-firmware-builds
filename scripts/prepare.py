@@ -108,6 +108,14 @@ def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
         raise ValueError(f'unsupported filesystem: {device["rootfs"]}')
     if len(re.findall(r'^CONFIG_TARGET_DEVICE_[a-z0-9_-]+_DEVICE_[a-z0-9_-]+=y$', source, re.M)) != 1:
         raise ValueError('device isolation failed; more than one device selected')
+    # Small devices can omit unused peripherals and diagnostics. OpenWrt still
+    # resolves dependencies of the packages that remain selected.
+    for package in device.get('omit_packages', []):
+        if not re.fullmatch(r'[a-z0-9][a-z0-9_.+-]*', package):
+            raise ValueError(f'invalid omitted package: {package!r}')
+        key = f'CONFIG_PACKAGE_{package}'
+        source = re.sub(rf'^(?:{re.escape(key)}=[ym]|# {re.escape(key)} is not set)\n', '', source, flags=re.M)
+        source += f'\n# {key} is not set\n'
     cfg_name = original_cfg.name.removesuffix('.cfg') + f".{device['id']}.cfg"
     (original_cfg.parent / cfg_name).write_text(source)
 
@@ -130,6 +138,19 @@ def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
     shared.symlink_to(cfg['selector-files'] + '.common', target_is_directory=True)
     specific = files_path / files_selector
     shutil.copytree(files_path / cfg['selector-files'], specific, symlinks=True)
+    if device.get('ht20_only_5ghz'):
+        # The standard FFDD generator requests an 80 MHz mode, which does
+        # not exist on single-band 802.11n CPEs.
+        hook = specific / 'etc' / 'ddmesh' / 'post-setup-wifi.sh'
+        if hook.exists() or hook.is_symlink():
+            raise ValueError('device overlay already has a post-setup-wifi hook')
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        base_hook = files_path / (cfg['selector-files'] + '.common') / 'etc' / 'ddmesh' / hook.name
+        hook.write_text(base_hook.read_text().rstrip() + '\n\n'
+                        'if uci -q get wireless.radio5g >/dev/null; then\n'
+                        '    uci set wireless.radio5g.htmode=HT20\n'
+                        'fi\n')
+        hook.chmod(0o755)
     release = (specific / 'etc' / 'version').read_text().strip()
     if release != lock['version']:
         raise ValueError(f'FFDD /etc/version={release} differs from reviewed {lock["version"]}')

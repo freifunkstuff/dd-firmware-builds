@@ -1,0 +1,53 @@
+{
+  "id": "cpe510-v1",
+  "revision": 1,
+  "dd_target": "ath79.25.generic",
+  "openwrt_device": "tplink_cpe510-v1",
+  "openwrt_platform": "ath79_generic",
+  "compatible": "tplink,cpe510-v1",
+  "supported_devices": ["tplink,cpe510-v1", "cpe510"],
+  "patches": "patches/cpe510-v1",
+  "rootfs": "squashfs",
+  "ht20_only_5ghz": true,
+  "image_format": "tplink-safeloader",
+  "kernel_format": "okli",
+  "calibration_offset": 20480,
+  "expected_openwrt_rev": "v25.12.4",
+  "expected_selector": "25.12",
+  "factory_support_entries": [
+    "CPE510(TP-LINK|UN|N300-5):1.0",
+    "CPE510(TP-LINK|UN|N300-5):1.1",
+    "CPE510(TP-LINK|UN|N300-5):1.1",
+    "CPE510(TP-LINK|US|N300-5):1.1",
+    "CPE510(TP-LINK|CA|N300-5):1.1",
+    "CPE510(TP-LINK|EU|N300-5):1.1",
+    "CPE520(TP-LINK|UN|N300-5):1.1",
+    "CPE520(TP-LINK|US|N300-5):1.1",
+    "CPE520(TP-LINK|EU|N300-5):1.1"
+  ],
+  "factory_compat_level": null,
+  "firmware_start": 262144,
+  "firmware_end": 8060928,
+  "omit_packages": [
+    "ddmesh-extra-modules", "htop", "tcpdump", "tmux", "libpcap", "libevent2-core",
+    "ddmesh-tethering", "ddmesh-usb-console", "ddmesh-usb-storage",
+    "kmod-phy-ath79-usb", "kmod-usb-common", "kmod-usb-core", "kmod-usb-dwc2",
+    "kmod-usb-dwc3", "kmod-usb-ehci", "kmod-usb-gadget", "kmod-usb-ledtrig-usbport",
+    "kmod-usb-net", "kmod-usb-net-cdc-ether", "kmod-usb-net-cdc-mbim", "kmod-usb-net-cdc-ncm",
+    "kmod-usb-net-huawei-cdc-ncm", "kmod-usb-net-ipheth", "kmod-usb-net-qmi-wwan",
+    "kmod-usb-net-rndis", "kmod-usb-ohci", "kmod-usb-ohci-pci", "kmod-usb-roles",
+    "kmod-usb-serial", "kmod-usb-serial-ch341", "kmod-usb-serial-option", "kmod-usb-serial-pl2303",
+    "kmod-usb-serial-wwan", "kmod-usb-storage", "kmod-usb-uhci", "kmod-usb-wdm",
+    "kmod-usb-xhci-hcd", "kmod-usb2", "kmod-usb2-pci", "kmod-usb3",
+    "kmod-scsi-core", "kmod-fs-vfat", "kmod-nls-base", "kmod-nls-cp437",
+    "kmod-nls-iso8859-1", "kmod-nls-utf8", "block-mount",
+    "libimobiledevice", "libimobiledevice-glue", "libplist", "libusbmuxd", "libusb-1.0",
+    "libudev-zero", "libxml2", "libopenssl", "comgt", "comgt-ncm", "umbim", "uqmi", "chat",
+    "wwan", "usbmuxd", "usb-modeswitch", "usbids", "usbutils"
+  ],
+  "required_rootfs_paths": [
+    "lib/modules/*/ath9k.ko",
+    "usr/bin/bmxd",
+    "usr/lib/ddmesh/ddmesh-bootconfig.sh"
+  ]
+}
