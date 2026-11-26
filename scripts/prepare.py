@@ -110,12 +110,26 @@ def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
         raise ValueError('device isolation failed; more than one device selected')
     # Small devices can omit unused peripherals and diagnostics. OpenWrt still
     # resolves dependencies of the packages that remain selected.
-    for package in device.get('omit_packages', []):
+    omitted = device.get('omit_packages', [])
+    for package in omitted:
         if not re.fullmatch(r'[a-z0-9][a-z0-9_.+-]*', package):
             raise ValueError(f'invalid omitted package: {package!r}')
         key = f'CONFIG_PACKAGE_{package}'
         source = re.sub(rf'^(?:{re.escape(key)}=[ym]|# {re.escape(key)} is not set)\n', '', source, flags=re.M)
         source += f'\n# {key} is not set\n'
+    # OpenWrt groups compile dependencies by Makefile, including dependencies
+    # of its unselected sibling packages. Suppress unused USB metapackages in
+    # this disposable checkout so ddmesh-base does not compile their libraries.
+    usb_meta = set(omitted) & {'ddmesh-tethering', 'ddmesh-usb-console', 'ddmesh-usb-storage'}
+    if usb_meta:
+        makefile = checkout / 'fw-feeds' / 'pool' / 'ddmesh-base' / 'Makefile'
+        recipe = makefile.read_text()
+        for package in sorted(usb_meta):
+            definition = f'$(eval $(call BuildPackage,$(PKG_NAME)-{package.removeprefix("ddmesh-")}))\n'
+            if recipe.count(definition) != 1:
+                raise ValueError(f'FFDD build recipe for {package} changed; review')
+            recipe = recipe.replace(definition, '')
+        makefile.write_text(recipe)
     cfg_name = original_cfg.name.removesuffix('.cfg') + f".{device['id']}.cfg"
     (original_cfg.parent / cfg_name).write_text(source)
 
