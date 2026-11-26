@@ -7,14 +7,12 @@ shared DTSI, the regulatory database and LNA handling unchanged.
 
 --- a/target/linux/ath79/dts/ar9344_tplink_cpe510-v1.dts
 +++ b/target/linux/ath79/dts/ar9344_tplink_cpe510-v1.dts
-@@ -12,1 +12,13 @@
+@@ -12,1 +12,11 @@
  };
 +
-+&art {
-+	nvmem-layout {
-+		cal_art_5000: calibration@5000 {
-+			reg = <0x5000 0x440>;
-+		};
++&{/ahb/spi@1f000000/flash@0/partitions/partition@7f0000/nvmem-layout} {
++	cal_art_5000: calibration@5000 {
++		reg = <0x5000 0x440>;
 +	};
 +};
 +
