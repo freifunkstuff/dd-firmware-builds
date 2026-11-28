@@ -1,0 +1,151 @@
+Subject: wifi: add an opt-in fixed-channel HT20 DFS mesh-only backend
+
+diff --git a/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh b/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
+index 6230f90..66b21be 100755
+--- a/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
++++ b/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
+@@ -199,6 +199,18 @@ function setup() {
+ 	delete config.hwmode;
+ 
+ 	validate('device', config);
++	if (config.ffdd_mesh_dfs_fixed) {
++		let vifs = values(data.interfaces);
++		if (config.band != '5g' || config.htmode != 'HT20' ||
++		    !match(`${config.channel}`, /^[1-9][0-9]*$/) ||
++		    !match(config.country_code ?? '', /^[A-Z]{2}$/) ||
++		    length(vifs) != 1 || vifs[0].config.mode != 'mesh' ||
++		    system('wpa_supplicant -vmesh')) {
++			log('ffdd_mesh_dfs_fixed requires 5 GHz HT20, a fixed channel, a country and one mesh VIF with mesh-capable wpad');
++			netifd.set_retry(false);
++			return 1;
++		}
++	}
+ 	setup_phy(data.phy, data.config, data.data);
+ 
+ 	let supplicant_mesh;
+diff --git a/package/network/config/wifi-scripts/files-ucode/usr/share/schema/wireless.wifi-device.json b/package/network/config/wifi-scripts/files-ucode/usr/share/schema/wireless.wifi-device.json
+index 0697e65..99a69d3 100755
+--- a/package/network/config/wifi-scripts/files-ucode/usr/share/schema/wireless.wifi-device.json
++++ b/package/network/config/wifi-scripts/files-ucode/usr/share/schema/wireless.wifi-device.json
+@@ -139,6 +139,10 @@
+ 			"type": "boolean",
+ 			"default": false
+ 		},
++		"ffdd_mesh_dfs_fixed": {
++			"description": "Experimental mesh-only fixed-channel DFS; does not permit transmission during CAC or NOP",
++			"type": "boolean"
++		},
+ 		"distance": {
+ 			"description": "Distance between the ap and the furthest client in meters",
+ 			"type": "number",
+diff --git a/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/supplicant.uc b/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/supplicant.uc
+index 2fad26d..2248b4b 100755
+--- a/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/supplicant.uc
++++ b/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/supplicant.uc
+@@ -96,6 +96,8 @@ function setup_sta(data, config) {
+ 		network_append('mode', 5);
+ 
+ 		set_fixed_freq(data, config);
++		if (data.ffdd_mesh_dfs_fixed)
++			network_append('mesh_dfs_fixed', 1);
+ 
+ 		if (config.encryption && config.encryption != 'none')
+ 			config.key_mgmt = 'SAE';
+diff --git a/package/network/services/hostapd/patches/903-ffdd-fixed-mesh-dfs.patch b/package/network/services/hostapd/patches/903-ffdd-fixed-mesh-dfs.patch
+new file mode 100644
+index 0000000..45855b1
+--- /dev/null
++++ b/package/network/services/hostapd/patches/903-ffdd-fixed-mesh-dfs.patch
+@@ -0,0 +1,92 @@
++Subject: wpa_supplicant: opt in to a singleton DFS candidate list for HT20 mesh
++
++diff --git a/wpa_supplicant/config.c b/wpa_supplicant/config.c
++index 4e49dd9..a8bc2df 100644
++--- a/wpa_supplicant/config.c
+++++ b/wpa_supplicant/config.c
++@@ -2746,6 +2746,7 @@ static const struct parse_data ssid_fields[] = {
++ 	{ INT_RANGE(mixed_cell, 0, 1) },
++ 	{ INT_RANGE(frequency, 0, 70200) },
++ 	{ INT_RANGE(fixed_freq, 0, 1) },
+++	{ INT_RANGE(mesh_dfs_fixed, 0, 1) },
++ 	{ INT_RANGE(enable_edmg, 0, 1) },
++ 	{ INT_RANGE(edmg_channel, 9, 13) },
++ #ifdef CONFIG_ACS
++diff --git a/wpa_supplicant/config_file.c b/wpa_supplicant/config_file.c
++index 9baf573..1e76dfc 100644
++--- a/wpa_supplicant/config_file.c
+++++ b/wpa_supplicant/config_file.c
++@@ -881,6 +881,7 @@ static void wpa_config_write_network(FILE *f, struct wpa_ssid *ssid)
++ 	INT(enable_edmg);
++ 	INT(edmg_channel);
++ 	INT(fixed_freq);
+++	INT(mesh_dfs_fixed);
++ #ifdef CONFIG_ACS
++ 	INT(acs);
++ #endif /* CONFIG_ACS */
++diff --git a/wpa_supplicant/config_ssid.h b/wpa_supplicant/config_ssid.h
++index 8fd3a8b..0a85fd0 100644
++--- a/wpa_supplicant/config_ssid.h
+++++ b/wpa_supplicant/config_ssid.h
++@@ -565,6 +565,9 @@ struct wpa_ssid {
++ 	 */
++ 	int fixed_freq;
++ 
+++	/* Restrict DFS channel selection for an experimental HT20 mesh. */
+++	int mesh_dfs_fixed;
+++
++ #ifdef CONFIG_ACS
++ 	/**
++ 	 * ACS - Automatic Channel Selection for AP mode
++diff --git a/wpa_supplicant/mesh.c b/wpa_supplicant/mesh.c
++index 425298b..5719078 100644
++--- a/wpa_supplicant/mesh.c
+++++ b/wpa_supplicant/mesh.c
++@@ -392,6 +392,11 @@ static int wpa_supplicant_mesh_init(struct wpa_supplicant *wpa_s,
++ 	bool is_dfs;
++ 	u8 chan;
++ 
+++	if (ssid->mesh_dfs_fixed && !wpa_s->conf->user_mpm) {
+++		wpa_msg(wpa_s, MSG_ERROR, "mesh_dfs_fixed requires user MPM");
+++		return -EINVAL;
+++	}
+++
++ 	if (!wpa_s->conf->user_mpm) {
++ 		/* not much for us to do here */
++ 		wpa_msg(wpa_s, MSG_WARNING,
++@@ -538,6 +543,35 @@ static int wpa_supplicant_mesh_init(struct wpa_supplicant *wpa_s,
++ 			   frequency);
++ 		goto out_free;
++ 	}
+++	if (ssid->mesh_dfs_fixed) {
+++		struct wpa_freq_range_list *list = &conf->acs_ch_list;
+++		struct hostapd_channel_data *channel;
+++
+++		channel = hw_get_channel_freq(conf->hw_mode, frequency, NULL,
+++					      wpa_s->hw.modes, wpa_s->hw.num_modes);
+++		if (!ssid->fixed_freq || !wpa_s->mesh_params->handle_dfs ||
+++		    (ifmsh->drv_flags & WPA_DRIVER_FLAGS_DFS_OFFLOAD) ||
+++		    !channel || (channel->flag & (HOSTAPD_CHAN_DISABLED |
+++						  HOSTAPD_CHAN_INDOOR_ONLY)) ||
+++		    frequency < 5000 || frequency >= 5925 ||
+++		    !freq->ht_enabled || freq->bandwidth != 20 ||
+++		    freq->sec_channel_offset || freq->vht_enabled ||
+++		    freq->he_enabled || freq->eht_enabled) {
+++			wpa_msg(wpa_s, MSG_ERROR,
+++				"mesh_dfs_fixed requires a permitted 5 GHz HT20 channel with host DFS");
+++			wpa_supplicant_mesh_deinit(wpa_s, true);
+++			return -EINVAL;
+++		}
+++
+++		/* Filter only the candidate list; leave CAC, radar and NOP to
+++		 * the normal hostap/mac80211 DFS paths. */
+++		list->range = os_malloc(sizeof(*list->range));
+++		if (!list->range)
+++			goto out_free;
+++		list->num = 1;
+++		list->range[0].min = conf->channel;
+++		list->range[0].max = conf->channel;
+++	}
++ 	if (conf->noscan)
++ 		ssid->noscan = 1;
++ 

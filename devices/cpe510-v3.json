@@ -1,6 +1,7 @@
 {
   "id": "cpe510-v3",
-  "revision": 1,
+  "revision": 2,
+  "experimental_outdoor_mesh": true,
   "dd_target": "ath79.25.generic",
   "openwrt_device": "tplink_cpe510-v3",
   "openwrt_platform": "ath79_generic",

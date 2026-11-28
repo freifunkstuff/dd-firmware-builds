@@ -110,6 +110,17 @@ def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
         raise ValueError('device isolation failed; more than one device selected')
     # Small devices can omit unused peripherals and diagnostics. OpenWrt still
     # resolves dependencies of the packages that remain selected.
+    outdoor_mesh = device.get('experimental_outdoor_mesh') is True
+    if outdoor_mesh:
+        if device['id'] != 'cpe510-v3' or not device.get('switchable_art_calibration'):
+            raise ValueError('outdoor mesh experiment requires the CPE510 v3 ART profile')
+        for old, new in (
+            ('CONFIG_PACKAGE_wpad-basic-mbedtls=y', '# CONFIG_PACKAGE_wpad-basic-mbedtls is not set'),
+            ('# CONFIG_PACKAGE_wpad-mesh-mbedtls is not set', 'CONFIG_PACKAGE_wpad-mesh-mbedtls=y'),
+        ):
+            if source.count('\n' + old + '\n') != 1:
+                raise ValueError(f'review package selection: {old}')
+            source = source.replace('\n' + old + '\n', '\n' + new + '\n')
     omitted = device.get('omit_packages', [])
     for package in omitted:
         if not re.fullmatch(r'[a-z0-9][a-z0-9_.+-]*', package):
@@ -138,6 +149,11 @@ def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
     patch_dir.mkdir()
     base_patches = sorted((checkout / 'fw-patches' / cfg['selector-patches']).glob('*.patch'))
     extra_patches = sorted((root / device['patches']).glob('*.patch')) if device.get('patches') else []
+    if outdoor_mesh:
+        backend = root / 'patches/cpe510-v3-dfs/903-ucode-mesh-dfs-fixed-channel.patch'
+        if not backend.is_file():
+            raise ValueError('missing experimental outdoor mesh backend')
+        extra_patches.append(backend)
     if not base_patches or (device.get('patches') and not extra_patches):
         raise ValueError('missing DD base or requested device patches')
     names = [p.name for p in base_patches + extra_patches]
@@ -181,6 +197,21 @@ def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
                         str(root / 'patches/ffdd/wifi5g-art-profile.patch')], cwd=specific, check=True,
                        stdout=sys.stderr)
         subprocess.run(['sh', '-n', str(wifi_cgi)], check=True)
+    if outdoor_mesh:
+        overlay = root / 'patches/ffdd/outdoor-mesh-v3.patch'
+        # This overlay is based on the pinned FFDD files with the ART UI already applied.
+        for name in ('usr/lib/ddmesh/ddmesh-setup-wifi.sh',):
+            target_file = specific / name
+            if not target_file.exists():
+                target_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(shared / name, target_file)
+        subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i',
+                        str(overlay)], cwd=specific, check=True, stdout=sys.stderr)
+        with (specific / 'etc/ddmesh/device-capabilities').open('a') as marker_file:
+            marker_file.write('wifi5g_outdoor_mesh=1\n')
+        for name in ('www/admin/wifi-5g.cgi', 'usr/lib/ddmesh/ddmesh-setup-wifi.sh',
+                     'usr/lib/ddmesh/ddmesh-outdoor-mesh.sh'):
+            subprocess.run(['sh', '-n', str(specific / name)], check=True)
     release = (specific / 'etc' / 'version').read_text().strip()
     if release != lock['version']:
         raise ValueError(f'FFDD /etc/version={release} differs from reviewed {lock["version"]}')

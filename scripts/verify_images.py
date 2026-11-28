@@ -251,8 +251,11 @@ def check_okli_device_tree(kernel: bytes, compatible: str, calibration_offset: i
             raise ValueError(f'WMAC {name} calibration does not reference ART offset 0x{offset:x}')
 
 
-def check_art_capabilities(data: bytes) -> None:
-    if data != b'wifi5g_art_profile=1\nwifi5g_art_default=standard\n':
+def check_art_capabilities(data: bytes, outdoor_mesh: bool = False) -> None:
+    expected = b'wifi5g_art_profile=1\nwifi5g_art_default=standard\n'
+    if outdoor_mesh:
+        expected += b'wifi5g_outdoor_mesh=1\n'
+    if data != expected:
         raise ValueError('rootfs device capabilities do not match the reviewed ART default')
 
 
@@ -365,7 +368,17 @@ def verify(source: Path, device: dict, lock: dict, out: Path) -> dict:
         if kernel_format == 'okli':
             capabilities = subprocess.check_output(
                 ('unsquashfs', '-cat', str(rootfs), 'etc/ddmesh/device-capabilities'), stderr=subprocess.PIPE)
-            check_art_capabilities(capabilities)
+            outdoor_mesh = device.get('experimental_outdoor_mesh') is True
+            check_art_capabilities(capabilities, outdoor_mesh)
+            if outdoor_mesh:
+                config = set((buildroot / '.config').read_text().splitlines())
+                if ('CONFIG_PACKAGE_wpad-mesh-mbedtls=y' not in config
+                        or 'CONFIG_PACKAGE_wpad-basic-mbedtls=y' in config):
+                    raise ValueError('experimental outdoor mesh needs the mesh wpad provider')
+                wpad = subprocess.check_output(
+                    ('unsquashfs', '-cat', str(rootfs), 'usr/sbin/wpad'), stderr=subprocess.PIPE)
+                if b'mesh_dfs_fixed\0' not in wpad:
+                    raise ValueError('experimental mesh backend missing from packaged wpad')
         expected_label = f"{lock['version']}-{device['id']}-r{device['revision']}"
         expected_marker = {
             'ffdd_version': lock['version'],
