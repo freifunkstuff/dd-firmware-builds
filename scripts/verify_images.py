@@ -21,6 +21,11 @@ import tempfile
 import zlib
 
 REPO = Path(__file__).resolve().parents[1]
+# CPE510 release profiles reviewed against OpenWrt v25.12.4 and its pinned
+# firmware-utils c42a3bc53da869d02c8ae4d62b3b08a95ff5833f.
+CPE510_PROFILES = {'cpe510-v1', 'cpe510-v2', 'cpe510-v3'}
+CPE510_DEFAULT_OFFSET = 0x1000
+ART_PROFILES = {0x1000: 'standard', 0x5000: 'high-power'}
 
 
 def run(*argv: str) -> str:
@@ -88,13 +93,19 @@ def check_consistent_images(kernel: bytes, factory_root: bytes, upgrade: bytes) 
     return squashfs_used
 
 
+def check_cpe_factory_vendor(header: bytes, vendor: str) -> None:
+    text = (vendor + '\r\n').encode('ascii')
+    if header[0x14:0x18 + len(text)] != struct.pack('>I', len(text)) + text:
+        raise ValueError('factory vendor metadata mismatch')
+
+
 def check_cpe_factory_metadata(support: bytes, soft_version: bytes, entries: list[str]) -> None:
     text = ('SupportList:\r\n' + ''.join(entry + '\r\n' for entry in entries)).encode('ascii')
     if support != struct.pack('>II', len(text), 0) + text + b'\xff':
         raise ValueError('factory SupportList mismatch (including order and duplicates)')
     # Legacy safeloader soft-version: 8-byte framing, 12-byte payload and trailer.
     # In particular, there is no modern 4-byte compatibility level.
-    if (len(soft_version) != 21 or soft_version[:8] != struct.pack('>II', 12, 0)
+    if (len(soft_version) != 21 or soft_version[:12] != struct.pack('>II', 12, 0) + b'\xff\0\0\0'
             or soft_version[-1:] != b'\xff'):
         raise ValueError('expected legacy factory soft-version without compatibility level')
 
@@ -111,8 +122,8 @@ def check_cpe_flash_layout(declared: dict, kernel_size: int, start: int, end: in
         'user-config': (0x7c0000, 0x10000), 'default-config': (0x7d0000, 0x10000),
         'log': (0x7e0000, 0x10000), 'radio': (0x7f0000, 0x10000),
     }
-    if declared != expected:
-        raise ValueError('unexpected CPE510 v1 safeloader flash partition layout')
+    if (start, end) != (0x40000, 0x7b0000) or declared != expected:
+        raise ValueError('unexpected CPE510 safeloader flash partition layout')
 
 
 def decompress_okli(kernel: bytes) -> bytes:
@@ -195,25 +206,54 @@ def parse_appended_dtb(kernel: bytes) -> dict[tuple[bytes, ...], dict[bytes, byt
 def check_okli_device_tree(kernel: bytes, compatible: str, calibration_offset: int,
                           radio: tuple[int, int]) -> None:
     nodes = parse_appended_dtb(kernel)
-    if compatible.encode() not in nodes[(b'',)].get(b'compatible', b'').split(b'\0'):
+    root = nodes[(b'',)]
+    if root.get(b'compatible') != compatible.encode() + b'\0qca,ar9344\0':
         raise ValueError('wrong device tree compatible within decompressed kernel')
+    model = f'TP-Link CPE510 {compatible.rsplit("-", 1)[-1]}'.encode() + b'\0'
+    if root.get(b'model') != model:
+        raise ValueError('wrong device tree model within decompressed kernel')
     wmac = nodes.get((b'', b'ahb', b'wmac@18100000'), {})
+    if wmac.get(b'compatible') != b'qca,ar9340-wifi\0' or wmac.get(b'status') != b'okay\0':
+        raise ValueError('device tree lacks enabled AR9344 WMAC')
+    if (wmac.get(b'freifunk-dresden,art-profile-select') != b''
+            or b'freifunk-dresden,art-default-high-power' in wmac
+            or calibration_offset != CPE510_DEFAULT_OFFSET):
+        raise ValueError('wrong WMAC ART selection capability or default')
     cells = wmac.get(b'nvmem-cells', b'')
-    if wmac.get(b'nvmem-cell-names') != b'mac-address\0calibration\0' or len(cells) != 8:
-        raise ValueError('WMAC device tree lacks MAC/calibration NVMEM cells')
-    calibration_handle = cells[4:]
-    matches = [(path, props) for path, props in nodes.items()
-               if props.get(b'phandle') == calibration_handle]
-    if len(matches) == 1 and calibration_handle != b'\0' * 4:
-        path, cell = matches[0]
-        partition = nodes.get(path[:-2], {})
-        if (len(path) >= 4 and path[-2] == b'nvmem-layout'
-                and partition.get(b'label') == b'art\0'
-                and partition.get(b'reg') == struct.pack('>II', *radio)
-                and cell.get(b'reg') == struct.pack('>II', calibration_offset, 0x440)
-                and calibration_offset + 0x440 <= radio[1]):
-            return
-    raise ValueError(f'WMAC calibration does not reference ART offset 0x{calibration_offset:x}')
+    if (wmac.get(b'nvmem-cell-names') != b'mac-address\0calibration\0calibration-alternate\0'
+            or len(cells) != 12):
+        raise ValueError('WMAC device tree lacks MAC/default/alternate calibration NVMEM cells')
+    mac_handle, primary_handle, alternate_handle = (cells[i:i + 4] for i in range(0, 12, 4))
+    if len({mac_handle, primary_handle, alternate_handle}) != 3:
+        raise ValueError('WMAC NVMEM cells must use distinct phandles')
+
+    partitions = (b'', b'ahb', b'spi@1f000000', b'flash@0', b'partitions')
+    art = partitions + (b'partition@7f0000',)
+    partition = nodes.get(art, {})
+    layout = art + (b'nvmem-layout',)
+    if (partition.get(b'label') != b'art\0' or partition.get(b'read-only') != b''
+            or partition.get(b'reg') != struct.pack('>II', *radio)
+            or nodes.get(layout, {}).get(b'compatible') != b'fixed-layout\0'):
+        raise ValueError('WMAC calibration lacks read-only ART partition with fixed NVMEM layout')
+
+    def check_cell(handle: bytes, path: tuple[bytes, ...], reg: tuple[int, int]) -> bool:
+        return (handle != b'\0' * 4 and nodes.get(path, {}).get(b'reg') == struct.pack('>II', *reg)
+                and [node for node, props in nodes.items() if props.get(b'phandle') == handle] == [path])
+
+    mac_path = partitions + (b'partition@30000', b'nvmem-layout', b'macaddr@8')
+    if not check_cell(mac_handle, mac_path, (0x8, 0x6)):
+        raise ValueError('WMAC MAC does not reference the stock info NVMEM cell')
+    alternate_offset = 0x5000
+    for name, handle, offset in (('default', primary_handle, calibration_offset),
+                                 ('alternate', alternate_handle, alternate_offset)):
+        cell_path = layout + (f'calibration@{offset:x}'.encode(),)
+        if offset + 0x440 > radio[1] or not check_cell(handle, cell_path, (offset, 0x440)):
+            raise ValueError(f'WMAC {name} calibration does not reference ART offset 0x{offset:x}')
+
+
+def check_art_capabilities(data: bytes) -> None:
+    if data != b'wifi5g_art_profile=1\nwifi5g_art_default=standard\n':
+        raise ValueError('rootfs device capabilities do not match the reviewed ART default')
 
 
 def get_release_file(root: Path, device: dict, kind: str) -> Path:
@@ -251,7 +291,14 @@ def verify(source: Path, device: dict, lock: dict, out: Path) -> dict:
             raise ValueError('factory SupportList mismatch (wrong vendor/model or multiple entries)')
         if not re.search(rf'^Compatibility level: {device["factory_compat_level"]}$', text, re.M):
             raise ValueError('factory software compatibility level does not match device')
-    elif kernel_format != 'okli' or device['id'] != 'cpe510-v1' or device['factory_compat_level'] is not None:
+    elif kernel_format == 'okli' and device['id'] in CPE510_PROFILES:
+        if (device['factory_compat_level'] is not None or device.get('switchable_art_calibration') is not True
+                or device.get('calibration_offset') != CPE510_DEFAULT_OFFSET
+                or device['compatible'] != 'tplink,' + device['id']):
+            raise ValueError('CPE510 profile does not match its reviewed ART default or board identity')
+        with factory.open('rb') as file:
+            check_cpe_factory_vendor(file.read(0x1014), device['factory_vendor'])
+    else:
         raise ValueError('no reviewed verifier for this device kernel format')
     contents = parse_partitions(text, 'Firmware image partitions:')
     declared = parse_partitions(text, '[Partition table]')
@@ -315,6 +362,10 @@ def verify(source: Path, device: dict, lock: dict, out: Path) -> dict:
         version = run('unsquashfs', '-cat', str(rootfs), 'etc/version').strip()
         marker = run('unsquashfs', '-cat', str(rootfs), 'etc/dd-device-build')
         credentials = run('unsquashfs', '-cat', str(rootfs), 'etc/config/credentials')
+        if kernel_format == 'okli':
+            capabilities = subprocess.check_output(
+                ('unsquashfs', '-cat', str(rootfs), 'etc/ddmesh/device-capabilities'), stderr=subprocess.PIPE)
+            check_art_capabilities(capabilities)
         expected_label = f"{lock['version']}-{device['id']}-r{device['revision']}"
         expected_marker = {
             'ffdd_version': lock['version'],
@@ -349,7 +400,11 @@ def verify(source: Path, device: dict, lock: dict, out: Path) -> dict:
         'dd_tag': lock['tag'], 'dd_tag_object_sha': lock['tag_object_sha'],
         'dd_commit': lock['commit_sha'],
         'build_parameters': 'matched configured GitHub Actions repository inputs; values omitted from report',
-        **({'factory_support_entries': device['factory_support_entries'],
+        **({'factory_vendor': device['factory_vendor'],
+             'factory_support_entries': device['factory_support_entries'],
+             'calibration_default_profile': ART_PROFILES[device['calibration_offset']],
+             'calibration_profile_offsets': {name: offset for offset, name in ART_PROFILES.items()},
+             'calibration_scope': 'ART EEPROM data selection only; no regulatory-domain or DFS override',
             'calibration_offset': device['calibration_offset']} if kernel_format == 'okli'
            else {'factory_support_list': device['factory_support_list']}),
         'factory_compat_level': device['factory_compat_level'],

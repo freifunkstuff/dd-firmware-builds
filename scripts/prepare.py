@@ -165,6 +165,22 @@ def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
                         '    uci set wireless.radio5g.htmode=HT20\n'
                         'fi\n')
         hook.chmod(0o755)
+    if device.get('switchable_art_calibration') is True:
+        if device['id'] not in ('cpe510-v1', 'cpe510-v2', 'cpe510-v3'):
+            raise ValueError('switchable ART calibration is only reviewed for CPE510 builds')
+        if device['calibration_offset'] != 0x1000:
+            raise ValueError('switchable CPE510 builds must default to ART 0x1000')
+        capabilities = specific / 'etc' / 'ddmesh' / 'device-capabilities'
+        capabilities.parent.mkdir(parents=True, exist_ok=True)
+        capabilities.write_text('wifi5g_art_profile=1\nwifi5g_art_default=standard\n')
+        wifi_cgi = specific / 'www' / 'admin' / 'wifi-5g.cgi'
+        if not wifi_cgi.exists():
+            wifi_cgi.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(shared / 'www' / 'admin' / wifi_cgi.name, wifi_cgi)
+        subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i',
+                        str(root / 'patches/ffdd/wifi5g-art-profile.patch')], cwd=specific, check=True,
+                       stdout=sys.stderr)
+        subprocess.run(['sh', '-n', str(wifi_cgi)], check=True)
     release = (specific / 'etc' / 'version').read_text().strip()
     if release != lock['version']:
         raise ValueError(f'FFDD /etc/version={release} differs from reviewed {lock["version"]}')

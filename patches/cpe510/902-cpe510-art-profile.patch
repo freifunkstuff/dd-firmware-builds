@@ -1,0 +1,293 @@
+Subject: ath79: add experimental CPE510 ART profile selection at boot
+
+Keep offset 0x1000 as the build default on all revisions. A post-restore
+preinit hook can pass an alternate request to ath9k before normal autoload.
+Both cells are in the existing read-only ART partition. Do not change DFS,
+regulatory rules or LNA setup. The alternate is experimental; OpenWrt
+reverted use of the secondary slot by default due to RF hardware damage
+reports. Reject alternates that would change regulatory inputs.
+
+diff --git a/package/base-files/files/lib/preinit/81_cpe510_art_profile b/package/base-files/files/lib/preinit/81_cpe510_art_profile
+new file mode 100644
+index 0000000..c7015a2
+--- /dev/null
++++ b/package/base-files/files/lib/preinit/81_cpe510_art_profile
+@@ -0,0 +1,41 @@
++# Read the restored UCI config after 80_mount_root. ath9k's ordinary
++# modules.d autoload remains the default path and does not run in early init.
++cpe510_load_art_profile() {
++	local marker=/rom/etc/ddmesh/device-capabilities
++	local profile dir
++
++	case "$(board_name)" in
++		tplink,cpe510-v1|tplink,cpe510-v2|tplink,cpe510-v3) ;;
++		*) return 0 ;;
++	esac
++	grep -Fqx 'wifi5g_art_profile=1' "$marker" || return 0
++
++	# Keep UCI's final LF (and preserve any other LFs in a malformed value).
++	profile="$(uci -q get ddmesh.network.wifi5g_art_profile && printf '.')"
++	case "$profile" in
++		'high-power
++.') ;;
++		''|'standard
++.'|'
++.') return 0 ;;
++		*) echo 'Invalid CPE510 ART profile; using build default standard' >&2
++		   return 0 ;;
++	esac
++
++	# kmodloader accepts module parameters in a private modules.d directory
++	# (not on the modprobe command line) and resolves ath9k dependencies.
++	if [ -d /sys/module/ath9k ]; then
++		echo 'ath9k already loaded; CPE510 ART preference not applied' >&2
++		return 0
++	fi
++	dir="$(mktemp -d /tmp/cpe510-art.XXXXXX)" || return 0
++	if ! printf '%s\n' 'ath9k dd_art_profile=high-power' > "$dir/90-ath9k" ||
++	   ! /sbin/kmodloader "$dir/"; then
++		echo 'Could not load CPE510 ART preference; leaving normal ath9k autoload enabled' >&2
++	fi
++	rm -f "$dir/90-ath9k"
++	rmdir "$dir"
++	return 0
++}
++
++[ "$INITRAMFS" = "1" ] || boot_hook_add preinit_main cpe510_load_art_profile
+diff --git a/package/kernel/mac80211/patches/ath9k/999-cpe510-art-profile.patch b/package/kernel/mac80211/patches/ath9k/999-cpe510-art-profile.patch
+new file mode 100644
+index 0000000..72a5d5a
+--- /dev/null
++++ b/package/kernel/mac80211/patches/ath9k/999-cpe510-art-profile.patch
+@@ -0,0 +1,182 @@
++Subject: ath9k: select validated CPE510 ART data before WMAC initialization
++
++diff --git a/drivers/net/wireless/ath/ath9k/ahb.c b/drivers/net/wireless/ath/ath9k/ahb.c
++index 058526c..1c40ea9 100644
++--- a/drivers/net/wireless/ath/ath9k/ahb.c
+++++ b/drivers/net/wireless/ath/ath9k/ahb.c
++@@ -53,6 +53,16 @@ static const struct ath_bus_ops ath_ahb_bus_ops  = {
++ 	.eeprom_read = ath_ahb_eeprom_read,
++ };
++ 
+++static ssize_t wifi5g_art_profile_show(struct device *dev,
+++				      struct device_attribute *attr, char *buf)
+++{
+++	struct ieee80211_hw *hw = dev_get_drvdata(dev);
+++	struct ath_softc *sc = hw->priv;
+++
+++	return sysfs_emit(buf, "%s\n", sc->dd_art_profile);
+++}
+++static DEVICE_ATTR_RO(wifi5g_art_profile);
+++
++ static int ath_ahb_probe(struct platform_device *pdev)
++ {
++ 	struct ieee80211_hw *hw;
++@@ -103,6 +113,12 @@ static int ath_ahb_probe(struct platform_device *pdev)
++ 		goto err_irq;
++ 	}
++ 
+++	if (sc->dd_art_profile) {
+++		dev_info(&pdev->dev, "ART profile loaded: %s\n", sc->dd_art_profile);
+++		if (device_create_file(&pdev->dev, &dev_attr_wifi5g_art_profile))
+++			dev_warn(&pdev->dev, "Could not publish ART profile status\n");
+++	}
+++
++ 	ah = sc->sc_ah;
++ 	ath9k_hw_name(ah, hw_name, sizeof(hw_name));
++ 	wiphy_info(hw->wiphy, "%s mem=0x%p, irq=%d\n",
++@@ -124,6 +140,8 @@ static void ath_ahb_remove(struct platform_device *pdev)
++ 	if (hw) {
++ 		struct ath_softc *sc = hw->priv;
++ 
+++		if (sc->dd_art_profile)
+++			device_remove_file(&pdev->dev, &dev_attr_wifi5g_art_profile);
++ 		ath9k_deinit_device(sc);
++ 		free_irq(sc->irq, sc);
++ 		ieee80211_free_hw(sc->hw);
++diff --git a/drivers/net/wireless/ath/ath9k/ath9k.h b/drivers/net/wireless/ath/ath9k/ath9k.h
++index bf8a1db..c478a10 100644
++--- a/drivers/net/wireless/ath/ath9k/ath9k.h
+++++ b/drivers/net/wireless/ath/ath9k/ath9k.h
++@@ -981,6 +981,7 @@ void ath_ant_comb_scan(struct ath_softc *sc, struct ath_rx_status *rs);
++ #define ATH9K_NUM_CHANCTX  2 /* supports 2 operating channels */
++ 
++ struct ath_softc {
+++	const char *dd_art_profile;
++ 	struct ieee80211_hw *hw;
++ 	struct device *dev;
++ 
++diff --git a/drivers/net/wireless/ath/ath9k/init.c b/drivers/net/wireless/ath/ath9k/init.c
++index a172284..6078234 100644
++--- a/drivers/net/wireless/ath/ath9k/init.c
+++++ b/drivers/net/wireless/ath/ath9k/init.c
++@@ -568,6 +568,110 @@ static void ath9k_eeprom_release(struct ath_softc *sc)
++ 	release_firmware(sc->sc_ah->eeprom_blob);
++ }
++ 
+++/* This parameter is supplied once by the CPE510 preinit hook. */
+++static char *dd_art_profile;
+++module_param(dd_art_profile, charp, 0400);
+++MODULE_PARM_DESC(dd_art_profile, "CPE510 ART profile: standard or high-power");
+++
+++static bool ath9k_cpe510_art_capable(struct ath_softc *sc)
+++{
+++	struct device_node *np = sc->dev->of_node;
+++
+++	return np && of_device_is_compatible(np, "qca,ar9340-wifi") &&
+++		of_property_read_bool(np, "freifunk-dresden,art-profile-select") &&
+++		(of_machine_is_compatible("tplink,cpe510-v1") ||
+++		 of_machine_is_compatible("tplink,cpe510-v2") ||
+++		 of_machine_is_compatible("tplink,cpe510-v3"));
+++}
+++
+++static bool ath9k_cpe510_art_valid(const struct ar9300_eeprom *eep, size_t len)
+++{
+++	u8 mask;
+++
+++	/* Only report/select a raw AR9300 ART cell, not blank data or OTP. */
+++	if (len != 0x440 || len != sizeof(*eep))
+++		return false;
+++
+++	mask = eep->baseEepHeader.txrxMask;
+++	return eep->eepromVersion && eep->eepromVersion != 0xff &&
+++	       (mask & 0x70) && (mask & 0x07) && !(mask & 0x88) &&
+++	       (eep->baseEepHeader.opCapFlags.opFlags & AR5416_OPFLAGS_11A);
+++}
+++
+++static bool ath9k_cpe510_same_limits(const struct ar9300_eeprom *base,
+++				    const struct ar9300_eeprom *alt)
+++{
+++	/* Calibration can change; regulatory inputs and chain masks cannot. */
+++	return base->eepromVersion == alt->eepromVersion &&
+++	       base->baseEepHeader.txrxMask == alt->baseEepHeader.txrxMask &&
+++	       base->baseEepHeader.opCapFlags.opFlags ==
+++					alt->baseEepHeader.opCapFlags.opFlags &&
+++	       !memcmp(base->baseEepHeader.regDmn, alt->baseEepHeader.regDmn,
+++		       sizeof(base->baseEepHeader.regDmn)) &&
+++	       base->modalHeader5G.antennaGain == alt->modalHeader5G.antennaGain &&
+++	       base->modalHeader2G.antennaGain == alt->modalHeader2G.antennaGain &&
+++	       !memcmp(base->ctlIndex_5G, alt->ctlIndex_5G, sizeof(base->ctlIndex_5G)) &&
+++	       !memcmp(base->ctl_freqbin_5G, alt->ctl_freqbin_5G, sizeof(base->ctl_freqbin_5G)) &&
+++	       !memcmp(base->ctlPowerData_5G, alt->ctlPowerData_5G, sizeof(base->ctlPowerData_5G)) &&
+++	       !memcmp(base->ctlIndex_2G, alt->ctlIndex_2G, sizeof(base->ctlIndex_2G)) &&
+++	       !memcmp(base->ctl_freqbin_2G, alt->ctl_freqbin_2G, sizeof(base->ctl_freqbin_2G)) &&
+++	       !memcmp(base->ctlPowerData_2G, alt->ctlPowerData_2G, sizeof(base->ctlPowerData_2G));
+++}
+++
+++static void *ath9k_cpe510_select_art(struct ath_softc *sc, void *base, size_t len)
+++{
+++	struct device *dev = sc->dev;
+++	struct nvmem_cell *cell;
+++	struct ar9300_eeprom *alt;
+++	size_t alt_len;
+++	long err;
+++
+++	if (!ath9k_cpe510_art_valid(base, len)) {
+++		dev_warn(dev, "Cannot verify standard ART data; keeping stock probe path\n");
+++		return base;
+++	}
+++
+++	sc->dd_art_profile = "standard";
+++	if (!dd_art_profile || !*dd_art_profile ||
+++	    !strcmp(dd_art_profile, "standard"))
+++		return base;
+++	if (strcmp(dd_art_profile, "high-power")) {
+++		dev_warn(dev, "Invalid ART profile selector; using build default standard\n");
+++		return base;
+++	}
+++
+++	cell = nvmem_cell_get(dev, "calibration-alternate");
+++	if (IS_ERR(cell)) {
+++		err = PTR_ERR(cell);
+++		goto fallback;
+++	}
+++	alt = nvmem_cell_read(cell, &alt_len);
+++	nvmem_cell_put(cell);
+++	if (IS_ERR(alt)) {
+++		err = PTR_ERR(alt);
+++		goto fallback;
+++	}
+++	if (!ath9k_cpe510_art_valid(alt, alt_len)) {
+++		dev_warn(dev, "Alternate ART data invalid; using build default standard\n");
+++		kfree(alt);
+++		return base;
+++	}
+++	if (!ath9k_cpe510_same_limits(base, alt)) {
+++		dev_warn(dev, "Alternate ART regulatory inputs or chain masks differ; using build default standard\n");
+++		kfree(alt);
+++		return base;
+++	}
+++
+++	sc->dd_art_profile = "high-power";
+++	kfree(base);
+++	return alt;
+++
+++fallback:
+++	dev_warn(dev, "Alternate ART read failed (%ld); using build default standard\n",
+++		 err);
+++	return base;
+++}
+++
++ static int ath9k_nvmem_request_eeprom(struct ath_softc *sc)
++ {
++ 	struct ath_hw *ah = sc->sc_ah;
++@@ -606,6 +710,9 @@ static int ath9k_nvmem_request_eeprom(struct ath_softc *sc)
++ 		return -EINVAL;
++ 	}
++ 
+++	if (ath9k_cpe510_art_capable(sc))
+++		buf = ath9k_cpe510_select_art(sc, buf, len);
+++
++ 	/* devres manages the calibration values release on shutdown */
++ 	ah->nvmem_blob = devm_kmemdup(sc->dev, buf, len, GFP_KERNEL);
++ 	kfree(buf);
+diff --git a/target/linux/ath79/dts/ar9344_tplink_cpe510-art-profile.dtsi b/target/linux/ath79/dts/ar9344_tplink_cpe510-art-profile.dtsi
+new file mode 100644
+index 0000000..4d5cc6b
+--- /dev/null
++++ b/target/linux/ath79/dts/ar9344_tplink_cpe510-art-profile.dtsi
+@@ -0,0 +1,13 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
++
++&{/ahb/spi@1f000000/flash@0/partitions/partition@7f0000/nvmem-layout} {
++	cal_art_5000: calibration@5000 {
++		reg = <0x5000 0x440>;
++	};
++};
++
++&wmac {
++	freifunk-dresden,art-profile-select;
++	nvmem-cells = <&macaddr_info_8>, <&cal_art_1000>, <&cal_art_5000>;
++	nvmem-cell-names = "mac-address", "calibration", "calibration-alternate";
++};
+diff --git a/target/linux/ath79/dts/ar9344_tplink_cpe510-v1.dts b/target/linux/ath79/dts/ar9344_tplink_cpe510-v1.dts
+index b1fe236..e6451b5 100644
+--- a/target/linux/ath79/dts/ar9344_tplink_cpe510-v1.dts
++++ b/target/linux/ath79/dts/ar9344_tplink_cpe510-v1.dts
+@@ -10,3 +10,5 @@
+ &led_link4 {
+ 	gpios = <&gpio 16 GPIO_ACTIVE_LOW>;
+ };
++
++#include "ar9344_tplink_cpe510-art-profile.dtsi"
+diff --git a/target/linux/ath79/dts/ar9344_tplink_cpe510-v2.dts b/target/linux/ath79/dts/ar9344_tplink_cpe510-v2.dts
+index 9985603..7987af0 100644
+--- a/target/linux/ath79/dts/ar9344_tplink_cpe510-v2.dts
++++ b/target/linux/ath79/dts/ar9344_tplink_cpe510-v2.dts
+@@ -6,3 +6,5 @@
+ 	compatible = "tplink,cpe510-v2", "qca,ar9344";
+ 	model = "TP-Link CPE510 v2";
+ };
++
++#include "ar9344_tplink_cpe510-art-profile.dtsi"
+diff --git a/target/linux/ath79/dts/ar9344_tplink_cpe510-v3.dts b/target/linux/ath79/dts/ar9344_tplink_cpe510-v3.dts
+index 5a9d0d4..d321ad9 100644
+--- a/target/linux/ath79/dts/ar9344_tplink_cpe510-v3.dts
++++ b/target/linux/ath79/dts/ar9344_tplink_cpe510-v3.dts
+@@ -6,3 +6,5 @@
+ 	compatible = "tplink,cpe510-v3", "qca,ar9344";
+ 	model = "TP-Link CPE510 v3";
+ };
++
++#include "ar9344_tplink_cpe510-art-profile.dtsi"
