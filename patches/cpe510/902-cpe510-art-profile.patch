@@ -25,8 +25,8 @@ index 0000000..c7015a2
 +	esac
 +	grep -Fqx 'wifi5g_art_profile=1' "$marker" || return 0
 +
-+	# Only the explicit CLI flag switches the slot. Ignore the old UI key.
-+	[ "$(uci -q get ddmesh.network.wifi5g_art_alternate)" = 1 ] || return 0
++	# Honor the existing ART profile setting, including on upgrade.
++	[ "$(uci -q get ddmesh.network.wifi5g_art_profile)" = high-power ] || return 0
 +
 +	# kmodloader accepts module parameters in a private modules.d directory
 +	# (not on the modprobe command line) and resolves ath9k dependencies.
