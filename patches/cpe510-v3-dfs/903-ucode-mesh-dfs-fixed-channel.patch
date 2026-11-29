@@ -56,7 +56,7 @@ new file mode 100644
 index 0000000..45855b1
 --- /dev/null
 +++ b/package/network/services/hostapd/patches/903-ffdd-fixed-mesh-dfs.patch
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,97 @@
 +Subject: wpa_supplicant: opt in to a singleton DFS candidate list for HT20 mesh
 +
 +diff --git a/wpa_supplicant/config.c b/wpa_supplicant/config.c
@@ -113,7 +113,7 @@ index 0000000..45855b1
 + 	if (!wpa_s->conf->user_mpm) {
 + 		/* not much for us to do here */
 + 		wpa_msg(wpa_s, MSG_WARNING,
-+@@ -538,6 +543,35 @@ static int wpa_supplicant_mesh_init(struct wpa_supplicant *wpa_s,
++@@ -538,6 +543,40 @@ static int wpa_supplicant_mesh_init(struct wpa_supplicant *wpa_s,
 + 			   frequency);
 + 		goto out_free;
 + 	}
@@ -127,8 +127,9 @@ index 0000000..45855b1
 ++		    (ifmsh->drv_flags & WPA_DRIVER_FLAGS_DFS_OFFLOAD) ||
 ++		    !channel || (channel->flag & (HOSTAPD_CHAN_DISABLED |
 ++						  HOSTAPD_CHAN_INDOOR_ONLY)) ||
+++		    frequency != ssid->frequency ||
 ++		    frequency < 5000 || frequency >= 5925 ||
-++		    !freq->ht_enabled || freq->bandwidth != 20 ||
+++		    !freq->ht_enabled || (freq->bandwidth && freq->bandwidth != 20) ||
 ++		    freq->sec_channel_offset || freq->vht_enabled ||
 ++		    freq->he_enabled || freq->eht_enabled) {
 ++			wpa_msg(wpa_s, MSG_ERROR,
@@ -136,6 +137,10 @@ index 0000000..45855b1
 ++			wpa_supplicant_mesh_deinit(wpa_s, true);
 ++			return -EINVAL;
 ++		}
+++
+++		/* Pure HT leaves bandwidth unset until the driver join. */
+++		freq->bandwidth = 20;
+++		freq->center_freq1 = frequency;
 ++
 ++		/* Filter only the candidate list; leave CAC, radar and NOP to
 ++		 * the normal hostap/mac80211 DFS paths. */
