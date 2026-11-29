@@ -57,6 +57,33 @@ def device_paths(device: dict, root: Path) -> None:
             raise ValueError('device patch directory must be within this repository')
 
 
+def prepare_mesh_packages(checkout: Path) -> None:
+    # FFDD's ddmesh-wifi selects this concrete provider (not a virtual
+    # dependency), even when OpenWrt's target defaults select mesh WPAD.
+    recipe_path = checkout / 'fw-feeds/pool/ddmesh-base/Makefile'
+    recipe = recipe_path.read_text()
+    old = '+@PACKAGE_wpa-cli +wpad-basic-mbedtls\n'
+    if recipe.count(old) != 1:
+        raise ValueError('FFDD ddmesh-wifi dependency changed; review the WPAD provider')
+    recipe_path.write_text(recipe.replace(old, '+@PACKAGE_wpa-cli +wpad-mesh-mbedtls\n'))
+
+    builder = checkout / 'build.sh'
+    script = builder.read_text()
+    marker = '\tmake defconfig\n'
+    if script.count(marker) != 1:
+        raise ValueError('FFDD defconfig hook changed; review the WPAD preflight')
+    preflight = '''\tmake defconfig || clean_up_exit 1
+\tif [ "$(grep -E '^CONFIG_PACKAGE_wpad(-[a-z0-9-]+)?=y$' .config)" != 'CONFIG_PACKAGE_wpad-mesh-mbedtls=y' ]; then
+\t\techo 'Mesh WPAD preflight failed: expected only wpad-mesh-mbedtls built into rootfs' >&2
+\t\tgrep -E '^CONFIG_PACKAGE_wpad.*=[ym]$' .config >&2 || true
+\t\tclean_up_exit 1
+\tfi
+\techo 'Mesh WPAD preflight passed: wpad-mesh-mbedtls is the rootfs provider'
+'''
+    builder.write_text(script.replace(marker, preflight))
+    subprocess.run(['bash', '-n', str(builder)], check=True)
+
+
 def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
     device_paths(device, root)
     check_git(checkout, lock)
@@ -121,6 +148,7 @@ def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
             if source.count('\n' + old + '\n') != 1:
                 raise ValueError(f'review package selection: {old}')
             source = source.replace('\n' + old + '\n', '\n' + new + '\n')
+        prepare_mesh_packages(checkout)
     omitted = device.get('omit_packages', [])
     for package in omitted:
         if not re.fullmatch(r'[a-z0-9][a-z0-9_.+-]*', package):
