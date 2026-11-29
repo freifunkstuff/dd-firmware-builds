@@ -1,0 +1,17 @@
+Subject: ath79: select one wpad provider in the isolated mesh build
+
+Rootfs package/install uses the subtarget's default package list as well as
+Kconfig. Remove the basic provider from that list, not only from Kconfig.
+This patch is staged only for the experimental CPE510 v3 checkout.
+
+--- a/target/linux/ath79/generic/target.mk
++++ b/target/linux/ath79/generic/target.mk
+@@ -1,7 +1,7 @@
+ BOARDNAME:=Generic
+ 
+-DEFAULT_PACKAGES += wpad-basic-mbedtls
++DEFAULT_PACKAGES += wpad-mesh-mbedtls
+ 
+ define Target/Description
+ 	Build firmware images for generic Atheros AR71xx/AR913x/AR934x based boards.
+ endef

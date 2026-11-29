@@ -153,7 +153,10 @@ def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
         backend = root / 'patches/cpe510-v3-dfs/903-ucode-mesh-dfs-fixed-channel.patch'
         if not backend.is_file():
             raise ValueError('missing experimental outdoor mesh backend')
-        extra_patches.append(backend)
+        package_defaults = backend.with_name('904-wpad-mesh-target-default.patch')
+        if not package_defaults.is_file():
+            raise ValueError('missing mesh wpad default-package override')
+        extra_patches.extend([backend, package_defaults])
     if not base_patches or (device.get('patches') and not extra_patches):
         raise ValueError('missing DD base or requested device patches')
     names = [p.name for p in base_patches + extra_patches]
