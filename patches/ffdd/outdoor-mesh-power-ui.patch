@@ -1,6 +1,6 @@
 --- a/www/admin/wifi-5g.cgi
 +++ b/www/admin/wifi-5g.cgi
-@@ -334,6 +334,11 @@
+@@ -457,6 +457,11 @@
  </tr>
  EOM
  fi
@@ -10,9 +10,9 @@
 +case "$power_configured" in ''|*[!0-9]*) power_configured=;; esac
 +power_actual=$(iwinfo "$power_iface" info 2>/dev/null | awk '/Tx-Power:/ && $2 ~ /^[0-9]+([.][0-9]+)?$/ && $3 == "dBm" {print $2 " dBm"; exit}')
  cat <<EOM
- <tr id="row_outdoor_range">
+ <tr id="row_outdoor_range" hidden>
  <th>Outdoor-Kanalbereich:</th>
-@@ -347,7 +352,8 @@
+@@ -470,7 +475,8 @@
  <tr><th>TX-Power:</th>
  <td><select name="form_wifi_txpower" size="1">
  $(echo "dummy" | awk -v cfg="$(uci -q get ddmesh.network.wifi_txpower_5g)" '{ for(v=1;v<=23;v++){ if(v==cfg){sel="selected";mark="* "}else{sel="";mark=""}; printf("<option %s value=\"%d\">%s%d dBm (%d mW)</option>\n",sel,v,mark,v,10^(v/10));}}')

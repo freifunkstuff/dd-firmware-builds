@@ -1,38 +1,106 @@
 --- a/www/admin/wifi-5g.cgi
 +++ b/www/admin/wifi-5g.cgi
-@@ -245,7 +245,34 @@
- </fieldset>
- </form>
- <br>
--
-+EOM
-+
+@@ -3,6 +3,7 @@
+ # GNU General Public License Version 3
+ 
+ export TITLE="Verwaltung &gt; Konfiguration: WIFI 5GHz"
++readonly WIFI5G_REQUEST_METHOD="${REQUEST_METHOD:-}"
+ 
+ . /usr/lib/www/page-pre.sh ${0%/*}
+ 
+@@ -10,6 +11,33 @@
+ . /lib/functions.sh
+ boardname=$(board_name) # function in function.sh
+ 
++art_capable=0
 +case "$boardname" in
 +	tplink,cpe510-v1|tplink,cpe510-v2|tplink,cpe510-v3)
-+		if grep -Fqx 'wifi5g_art_profile=1' /rom/etc/ddmesh/device-capabilities 2>/dev/null; then
-+			art_active=''
-+			for art_status in /sys/bus/platform/devices/*18100000.wmac/wifi5g_art_profile; do
-+				[ -r "$art_status" ] || continue
-+				IFS= read -r art_active < "$art_status"
-+				break
-+			done
-+			case "$art_active" in
-+				standard) art_label='Standard' ;;
-+				high-power) art_label='Alternative (High Power)' ;;
-+				*) art_label='nicht verf&uuml;gbar' ;;
-+			esac
-+			cat <<EOM
-+<fieldset class="bubble">
-+<legend>Werkskalibrierung</legend>
-+Aktiv: <strong>$art_label</strong>
-+</fieldset>
-+<br>
-+EOM
-+		fi
++		grep -Fqx 'wifi5g_art_profile=1' /rom/etc/ddmesh/device-capabilities 2>/dev/null && art_capable=1
 +		;;
 +esac
 +
++validate_art_profile_post()
++{
++	# Use the original value, not process_query's sanitized form variables.
++	art_profile_setting=$(printf '%s' "$QUERY_STRING" | awk '
++		BEGIN { RS="&" }
++		{
++			name=$0; sub(/=.*/, "", name)
++			if (name == "form_wifi5g_art_profile") {
++				++profiles
++				profile=substr($0,length(name)+2)
++			}
++		}
++		END {
++			if (!profiles) exit
++			if (profiles != 1 || (profile != "standard" && profile != "high-power")) exit 1
++			print profile
++		}') || return 1
++	[ -z "$art_profile_setting" ] || [ "$art_capable" = 1 ]
++}
++
+ 
+ cat<<EOF
+ <h2>$TITLE</h2>
+@@ -235,6 +263,34 @@
+ </table>
+ </div>
+ 
++EOM
++if [ "$art_capable" = 1 ]; then
++	art_configured=$(uci -q get ddmesh.network.wifi5g_art_profile)
++	art_active=''
++	for art_status in /sys/bus/platform/devices/*18100000.wmac/wifi5g_art_profile; do
++		[ -r "$art_status" ] || continue
++		IFS= read -r art_active < "$art_status"
++		break
++	done
++	case "$art_active" in
++		standard) art_label='Standard' ;;
++		high-power) art_label='High Power' ;;
++		*) art_label='nicht verf&uuml;gbar' ;;
++	esac
++	cat <<EOM
++<table>
++<tr>
++<th><label for="id_wifi5g_art_profile">Werkskalibrierung (ART):</label></th>
++<td><select id="id_wifi5g_art_profile" name="form_wifi5g_art_profile">
++<option value="standard" $([ "$art_configured" != high-power ] && echo selected)>Standard</option>
++<option value="high-power" $([ "$art_configured" = high-power ] && echo selected)>High Power</option>
++</select> <b>Aktiv:</b> $art_label<br><strong>Warnung:</strong> Die Einstellung &bdquo;High Power&ldquo; kann die Funkendstufe &uuml;berlasten und das Ger&auml;t dauerhaft besch&auml;digen. Je nach Kanal und Sendeleistung k&ouml;nnen zul&auml;ssige Funkgrenzwerte &uuml;berschritten werden.</td>
++</tr>
++</table>
++EOM
++fi
 +cat <<EOM
- <fieldset class="bubble">
- <legend>Kanal-Info</legend>
++
  <table>
+ <tr><td colspan="2">&nbsp;</td></tr>
+ <tr>
+@@ -304,7 +360,11 @@
+ 
+ else #query string
+ 
+-	if [ -n "$form_wifi_submit" ]; then
++	if [ "$WIFI5G_REQUEST_METHOD" != POST ] || [ -z "$form_wifi_submit" ]; then
++		notebox "Es wurden keine Einstellungen ge&auml;ndert."
++	elif ! validate_art_profile_post; then
++		notebox "Ung&uuml;ltiges oder nicht unterst&uuml;tztes ART-Profil. Es wurden keine Einstellungen ge&auml;ndert."
++	else
+ 
+ 		[ -z "$form_wifi_txpower" ] && form_wifi_txpower="$(uci -q get ddmesh.network.wifi_txpower_5g)"
+ 
+@@ -331,12 +391,11 @@
+ 		uci set credentials.wificlient_5g.key="$(uhttpd -d "$form_wificlient_5g_key")"
+ 		uci set credentials.wificlient_5g.macaddr="$(uhttpd -d "$form_wificlient_5g_macaddr")"
+ 
++		[ -z "$art_profile_setting" ] || uci set ddmesh.network.wifi5g_art_profile="$art_profile_setting"
+ 		uci set ddmesh.boot.boot_step=2
+ 		uci commit
+ 		notebox "Die ge&auml;nderten Einstellungen wurden &uuml;bernommen. Die Einstellungen sind erst beim n&auml;chsten <A HREF="reset.cgi">Neustart</A> aktiv."
+ 
+-	else #submit
+-		notebox "Es wurden keine Einstellungen ge&auml;ndert."
+ 	fi #submit
+ 
+ fi #query string

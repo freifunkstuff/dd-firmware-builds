@@ -1,48 +1,156 @@
 --- /dev/null
 +++ b/usr/lib/ddmesh/ddmesh-outdoor-mesh.sh
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,31 @@
 +#!/bin/sh
-+# Experimental outdoor mesh is available only in images that ship the DFS integration.
++# Outdoor mesh is available only in images that ship the DFS integration.
 +ddmesh_outdoor_mesh_enabled()
 +{
 +	grep -Fqx 'wifi5g_outdoor_mesh=1' /rom/etc/ddmesh/device-capabilities 2>/dev/null
 +}
 +
-+# Return HT20 candidates wholly inside the German outdoor DFS band. This is a
-+# configuration allowlist, not DFS clearance: the kernel still decides if and
-+# when the radio may transmit. A channel in NOP remains a valid saved choice.
++# HT20 output: primary. HT40 output: primary, secondary, explicit HT mode.
++# "saved" checks country policy and hardware without using stale active flags.
 +ddmesh_outdoor_mesh_channels()
 +{
-+	[ "$(uci -q get ddmesh.network.wifi_country)" = DE ] || return 1
-+	case "$1" in
-+		phy[0-9]*) case "${1#phy}" in *[!0-9]*) return 1 ;; esac ;;
-+		*) return 1 ;;
-+	esac
-+	LC_ALL=C iw phy "$1" channels | awk '
-+		function emit() {
-+			if (candidate && radar && !disabled && width_ok) print channel
-+		}
-+		/^[[:space:]]*\*[[:space:]]+[0-9]+ MHz \[[0-9]+\]/ {
-+			emit()
-+			frequency = $2 + 0
-+			channel = $4
-+			gsub(/[^0-9]/, "", channel)
-+			candidate = (channel >= 100 && channel <= 140 && channel % 4 == 0 && frequency == 5000 + 5 * channel)
-+			radar = (tolower($0) ~ /radar detection/)
-+			disabled = (tolower($0) ~ /disabled/)
-+			width_ok = 1
-+			next
-+		}
-+		/DFS state:|Radar detection/ { radar = 1 }
-+		/Channel widths:/ { width_ok = ($0 ~ /(^|[[:space:]])20MHz([[:space:]]|$)/) }
-+		END { emit() }
++	local country
++	country=$(uci -q get ddmesh.network.wifi_country) || return 1
++	ucode /usr/lib/ddmesh/ddmesh-outdoor-regdb.uc "$country" "${2:-20}" "$1" "${3:-active}"
++}
++
++ddmesh_outdoor_mesh_htmode()
++{
++	local channels
++	channels=$(ddmesh_outdoor_mesh_channels "$1" "${3:-20}" "${4:-active}") || return 1
++	printf '%s\n' "$channels" | awk -v primary="$2" '
++		BEGIN { if (primary !~ /^[1-9][0-9]?[0-9]?$/) exit 1 }
++		"x" $1 == "x" primary { print (NF == 3 ? $3 : "HT20"); found = 1; exit }
++		END { if (!found) exit 1 }
 +	'
 +}
 +
 +ddmesh_outdoor_mesh_channel_valid()
 +{
-+	case "$2" in 1[0-4][0-9]) ;; *) return 1 ;; esac
-+	ddmesh_outdoor_mesh_channels "$1" | grep -Fxq "$2"
++	ddmesh_outdoor_mesh_htmode "$@" >/dev/null
++}
+--- /dev/null
++++ b/usr/lib/ddmesh/ddmesh-outdoor-regdb.uc
+@@ -0,0 +1,117 @@
++#!/usr/bin/ucode
++// Country policy and radio capabilities, not clearance to transmit.
++import { readfile } from 'fs';
++import * as nl from 'nl80211';
++const country = ARGV[0] ?? '', width = ARGV[1] ?? '';
++const phy = ARGV[2] ?? '', mode = ARGV[3] ?? '';
++if (!match(country, /^[A-Z]{2}$/) || !(width in ['20', '40']) ||
++    !match(phy, /^phy[0-9]+$/) || !(mode in ['saved', 'active', 'status']))
++	die('invalid outdoor mesh channel query\n');
++const id = int(substr(phy, 3));
++const c = nl.const;
++function country_applied() {
++	let global = nl.request(c.NL80211_CMD_GET_REG, 0);
++	if (global?.reg_alpha2 == country) return true;
++	let local = nl.request(c.NL80211_CMD_GET_REG, 0, { wiphy: id });
++	return local?.reg_alpha2 == country;
++}
++const active = mode != 'saved' && country_applied();
++if (mode == 'status') {
++	print(active ? 'applied\n' : 'pending\n');
++	exit(0);
++}
++const bw = int(width) * 1000;
++const db = readfile('/lib/firmware/regulatory.db', 262145);
++const n = length(db);
++function check(ok) {
++	if (!ok) die('invalid or unsupported regulatory.db\n');
++}
++check(type(db) == 'string' && n >= 12 && n <= 262144);
++function u8(p) { return ord(db, p); }
++function u16(p) { return u8(p) * 256 + u8(p + 1); }
++function u32(p) { return u16(p) * 65536 + u16(p + 2); }
++check(u32(0) == 0x52474442 && u32(4) == 20);
++let coll = 0, table_end = 8;
++for (; table_end + 4 <= n; table_end += 4) {
++	let code = substr(db, table_end, 2), ptr = 4 * u16(table_end + 2);
++	if (ptr == 0) { check(u16(table_end) == 0); break; }
++	check((code == '00' || match(code, /^[A-Z]{2}$/)) && ptr < n);
++	if (code == country) { check(coll == 0); coll = ptr; }
++}
++check(table_end + 4 <= n);
++if (!coll) die('unknown regulatory country\n');
++check(coll >= table_end + 4 && coll + 3 <= n);
++let len = u8(coll), count = u8(coll + 1), ptrs = coll + len + len % 2;
++check(len >= 3 && count > 0 && ptrs + count * 2 <= n);
++let rules = [];
++for (let i = 0; i < count; i++) {
++	let p = 4 * u16(ptrs + i * 2);
++	check(p >= table_end + 4 && p + 16 <= n && u8(p) >= 16 && p + u8(p) <= n);
++	let flags = u8(p + 1), lo = u32(p + 4), hi = u32(p + 8), maxbw = u32(p + 12);
++	check(lo < hi && maxbw > 0 && (!length(rules) || lo >= rules[length(rules)-1].lo));
++	push(rules, { lo, hi, maxbw, flags });
++}
++// Follow the 6.18.26 cfg80211 20 MHz rule lookup and AUTO_BW width model.
++function fits(f, lo, hi) { return f - 10000 >= lo && f + 10000 <= hi; }
++function rule_index(f) {
++	for (let i = 0; i < length(rules); ++i)
++		if (fits(f, rules[i].lo, rules[i].hi)) return i;
++	return -1;
++}
++function maxwidth(i) {
++	let r = rules[i];
++	if (!(r.flags & 0x10)) return r.maxbw;
++	let lo = r.lo, hi = r.hi;
++	for (let j = i - 1; j >= 0 && rules[j].hi >= lo; --j) lo = rules[j].lo;
++	for (let j = i + 1; j < length(rules) && rules[j].lo <= hi; ++j) hi = rules[j].hi;
++	return hi - lo;
++}
++function constituent(f) {
++	let i = rule_index(f), flags;
++	if (i >= 0) {
++		if (maxwidth(i) < bw) return null;
++		flags = rules[i].flags;
++	} else {
++		let l = rule_index(f - 20000), r = rule_index(f + 20000);
++		if (l < 0 || r < 0 || rules[l].hi != rules[r].lo ||
++		    !fits(f, rules[l].lo, rules[r].hi)) return null;
++		// Adjacent path clears NO_20MHZ after combined geometry fits;
++		// it does not clear the union of NO_HT40 width limits.
++		if (bw == 40000 && min(maxwidth(l), maxwidth(r)) < bw) return null;
++		flags = rules[l].flags | rules[r].flags;
++	}
++	// Match fixed-mesh wpad: NO_IR is valid on a radar constituent;
++	// actual beaconing remains forbidden until the complete chandef clears DFS.
++	if ((flags & ~0x1c) || ((flags & 8) && !(flags & 4))) return null;
++	return flags;
++}
++// ucode merges a split dump scoped by wiphy into one response object.
++const radio = nl.request(c.NL80211_CMD_GET_WIPHY, c.NLM_F_DUMP,
++	{ wiphy: id, split_wiphy_dump: true });
++if (type(radio) != 'object' || radio.wiphy != id)
++	die('could not read outdoor mesh radio\n');
++const band = radio.wiphy_bands?.[1]; // NL80211_BAND_5GHZ
++if (band?.ht_capa == null || (bw == 40000 && !(band.ht_capa & 2))) exit(0);
++let channels = {};
++for (let f in band.freqs ?? [])
++	if (f?.freq && !f.offset) channels[f.freq] = f;
++function supported(f) {
++	let ch = channels[f];
++	if (!ch) return false;
++	// Before the requested country is applied, disabled/width/IR bits can
++	// reflect the old domain. Check only hardware then, not DFS state.
++	return !active || !(ch.disabled || ch.indoor_only || ch.no_20mhz || (ch.no_ir && !ch.radar));
++}
++if (bw == 20000) {
++	for (let f = 5005; f < 5925; f += 5)
++		if (supported(f) && constituent(f * 1000) !== null) print((f - 5000) / 5, '\n');
++} else {
++	// Annex J lower primary channels, as used by hostapd in the 5 GHz band.
++	for (let ch in [36, 44, 52, 60, 100, 108, 116, 124, 132, 140, 149, 157, 165, 173]) {
++		let f = 5000 + 5 * ch;
++		if (!supported(f) || !supported(f + 20) ||
++		    constituent(f * 1000) === null || constituent((f + 20) * 1000) === null) continue;
++		if (!active || !channels[f].no_ht40_plus) print(ch, ' ', ch + 4, ' HT40+\n');
++		if (!active || !channels[f + 20].no_ht40_minus) print(ch + 4, ' ', ch, ' HT40-\n');
++	}
 +}
 --- a/usr/lib/ddmesh/ddmesh-setup-wifi.sh
 +++ b/usr/lib/ddmesh/ddmesh-setup-wifi.sh
@@ -54,32 +162,33 @@
  
  setup_wireless()
  {
-@@ -31,6 +32,24 @@
-  # --- update and detect 2/5GHz radios
+@@ -32,6 +33,25 @@
   # "store" should only be done here when creating wireless config (it writes to flash)
   eval $(/usr/lib/ddmesh/ddmesh-utils-wifi-info.sh store)
-+
-+ local indoor_5g outdoor_mesh outdoor_channel public_ap_5g
+ 
++ local indoor_5g outdoor_mesh outdoor_channel outdoor_width outdoor_htmode public_ap_5g
 + indoor_5g="$(uci -q get ddmesh.network.wifi_indoor_5g)"
 + outdoor_mesh=off
 + public_ap_5g=1
++ [ "$(uci -q get ddmesh.network.wifi_public_ap_5g)" != 0 ] || public_ap_5g=0
 + if [ "$wifi5g_mode" = normal ] && [ "$indoor_5g" != 1 ] &&
 +    ddmesh_outdoor_mesh_enabled &&
 +    [ "$(uci -q get ddmesh.network.wifi_outdoor_mesh_5g)" = 1 ]; then
 +	outdoor_channel="$(uci -q get ddmesh.network.wifi_outdoor_mesh_channel_5g)"
++	outdoor_width="$(uci -q get ddmesh.network.wifi_outdoor_mesh_width_5g)"
 +	if [ "${wifi_status_radio5g_mode_mesh:-0}" -gt 0 ] &&
-+	   ddmesh_outdoor_mesh_channel_valid "$wifi_status_radio5g_phy" "$outdoor_channel"; then
++	   outdoor_htmode=$(ddmesh_outdoor_mesh_htmode "$wifi_status_radio5g_phy" "$outdoor_channel" "$outdoor_width" saved); then
 +		outdoor_mesh=on
-+		public_ap_5g=0
 +	else
 +		outdoor_mesh=invalid
-+		logger -t "$LOGGER_TAG" 'Invalid experimental outdoor mesh configuration; 5 GHz remains disabled'
++		logger -t "$LOGGER_TAG" 'Invalid outdoor mesh configuration; 5 GHz remains disabled'
 +	fi
 + fi
- 
++
   # --- devices ---
   # 2.4Ghz
-@@ -62,15 +81,19 @@
+  uci -q add wireless wifi-device
+@@ -62,15 +82,19 @@
  	uci set wireless.radio5g.band="5g"
  	uci set wireless.radio5g.country="$(uci -q get ddmesh.network.wifi_country)"
  
@@ -92,7 +201,7 @@
  		if [ "$wifi5g_mode" = "client" ]; then
  			uci delete wireless.radio5g.channel
 +		elif [ "$outdoor_mesh" = on ]; then
-+			uci set wireless.radio5g.htmode='HT20'
++			uci set wireless.radio5g.htmode="$outdoor_htmode"
 +			uci set wireless.radio5g.channel="$outdoor_channel"
 +			uci set wireless.radio5g.ffdd_mesh_dfs_fixed=1
  		else
@@ -101,7 +210,7 @@
  				# because we indoor ch36 (indoor 80Mhz: ch 36,40,44,48)
  				uci set wireless.radio5g.htmode="${wifi_status_radio5g_htmode}80"
  				uci set wireless.radio5g.channel="$(uci -q get ddmesh.network.wifi_channel_5g)"
-@@ -154,7 +177,7 @@
+@@ -154,7 +178,7 @@
  
  
   # add 5GHz
@@ -110,7 +219,7 @@
  	if [ "$wifi5g_mode" = "client" ]; then
  		test -z "$(uci -q get wireless.@wifi-iface[$iface])" && uci add wireless wifi-iface
  		uci rename wireless.@wifi-iface[$iface]='cwan'
-@@ -169,7 +192,7 @@
+@@ -169,7 +193,7 @@
  		uci set wireless.@wifi-iface[$iface].macaddr="$(uci -q get credentials.wificlient_5g.macaddr)"
  		iface=$((iface + 1))
  	else
@@ -119,7 +228,7 @@
  			test -z "$(uci -q get wireless.@wifi-iface[$iface])" && uci add wireless wifi-iface
  			uci rename wireless.@wifi-iface[$iface]='wifi2_5g'
  			uci set wireless.@wifi-iface[$iface].device='radio5g'
-@@ -188,9 +211,9 @@
+@@ -188,9 +212,9 @@
  			iface=$((iface + 1))
  		fi
  
@@ -131,28 +240,20 @@
  				test -z "$(uci -q get wireless.@wifi-iface[$iface])" && uci -q add wireless wifi-iface
  				uci rename wireless.@wifi-iface[$iface]='wifi_mesh5g'
  				uci set wireless.@wifi-iface[$iface].device='radio5g'
-@@ -235,7 +258,7 @@
+@@ -235,7 +259,7 @@
   fi
  
   # - wifi3-5g (private ap)
 - if [ "$wifi5g_mode" = "normal" -a "$wifi_status_radio5g_present" = "1" ]; then
-+ if [ "$wifi5g_mode" = "normal" -a "$wifi_status_radio5g_present" = "1" ] && [ "$outdoor_mesh" = off ]; then
++ if [ "$wifi5g_mode" = "normal" -a "$wifi_status_radio5g_present" = "1" ] && [ "$outdoor_mesh" != invalid ]; then
  	if [ "$wifi_status_radio5g_mode_ap" -gt 1 ]; then
  		if [ "$(uci -q get ddmesh.network.wifi3_5g_enabled)" = "1" -a -n "$(uci -q get credentials.wifi_5g.private_ssid)" ] && [ "$(uci -q get ddmesh.network.wifi3_5g_security)" != "1" -o -n "$(uci -q get credentials.wifi_5g.private_key)" ]; then
  			test -z "$(uci -q get wireless.@wifi-iface[$iface])" && uci add wireless wifi-iface
 --- a/www/admin/wifi-5g.cgi
 +++ b/www/admin/wifi-5g.cgi
-@@ -3,6 +3,7 @@
- # GNU General Public License Version 3
- 
- export TITLE="Verwaltung &gt; Konfiguration: WIFI 5GHz"
-+readonly WIFI5G_REQUEST_METHOD="${REQUEST_METHOD:-}"
- 
- . /usr/lib/www/page-pre.sh ${0%/*}
- 
-@@ -10,6 +11,60 @@
- . /lib/functions.sh
- boardname=$(board_name) # function in function.sh
+@@ -38,6 +38,151 @@
+ 	[ -z "$art_profile_setting" ] || [ "$art_capable" = 1 ]
+ }
  
 +outdoor_mesh_capable=0
 +if [ "$boardname" != "glinet,gl-e750" ] && [ -r /usr/lib/ddmesh/ddmesh-outdoor-mesh.sh ]; then
@@ -160,36 +261,126 @@
 +	ddmesh_outdoor_mesh_enabled && outdoor_mesh_capable=1
 +fi
 +
++wifi5g_roaming_active()
++{
++	[ "${_ddmesh_wifi2roaming:-0}" = 1 ] &&
++		[ "$(uci -q get ddmesh.network.wifi2_roaming_enabled)" = 1 ]
++}
++
++wifi5g_escape_html()
++{
++	printf '%s' "$1" | sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
++}
++
++validate_wifi5g_location_post()
++{
++	local location
++	location=$(printf '%s' "$QUERY_STRING" | awk '
++		BEGIN { RS="&" }
++		{
++			name=$0; sub(/=.*/, "", name)
++			if (name ~ /^(form_wifi5g_mode|form_wifi_location|form_wifi_indoor)$/) {
++				if (!index($0,"=") || ++seen[name] > 1) bad=1
++				value[name]=substr($0,length(name)+2)
++			}
++		}
++		END {
++			mode=value["form_wifi5g_mode"]
++			legacy=value["form_wifi_indoor"]
++			location=value["form_wifi_location"]
++			if (bad || mode !~ /^(normal|client|disabled)$/) exit 1
++			if (seen["form_wifi_indoor"] && (seen["form_wifi_location"] || legacy !~ /^(0|1)$/)) exit 1
++			if (seen["form_wifi_location"] && (mode != "normal" || location !~ /^(inside|outside)$/)) exit 1
++			print mode, (location == "inside" || legacy == "1" ? 1 : 0)
++		}') || return 1
++	set -- $location
++	[ "$1" = "$form_wifi5g_mode" ] || return 1
++	wifi5g_indoor_setting=$2
++}
++
++validate_wifi5g_public_post()
++{
++	local parsed raw_suffix has_suffix
++	public_ap_setting=legacy
++	public_ssid_custom=legacy
++	public_ssid_suffix=
++	parsed=$(printf '%s' "$QUERY_STRING" | awk '
++		BEGIN { RS="&" }
++		{
++			name=$0; sub(/=.*/, "", name)
++			if (name ~ /^form_wifi_(public_ap(_present)?|custom_essid|ap_ssid)$/) {
++				++fields
++				if (!index($0,"=") || ++seen[name] > 1) bad=1
++				value[name]=substr($0,length(name)+2)
++			}
++		}
++		END {
++			if (!fields) { print "legacy"; exit }
++			ap=seen["form_wifi_public_ap"]
++			custom=seen["form_wifi_custom_essid"]
++			suffix=seen["form_wifi_ap_ssid"]
++			raw=value["form_wifi_ap_ssid"]
++			if (bad || value["form_wifi_public_ap_present"] !~ /^1$/ ||
++			    (ap && value["form_wifi_public_ap"] !~ /^1$/) ||
++			    (custom && value["form_wifi_custom_essid"] !~ /^1$/) ||
++			    (suffix != custom) || (custom && !ap) ||
++			    raw !~ /^([a-zA-Z0-9.*_+-]|%[0-9a-fA-F][0-9a-fA-F])*$/ ||
++			    raw ~ /%(0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF])/) exit 1
++			printf "%d:%d:%s\n", ap, custom, raw
++		}') || return 1
++	[ "$parsed" = legacy ] && return 0
++	[ "$form_wifi5g_mode" = normal ] &&
++		[ "${wifi_status_radio5g_mode_ap:-0}" -gt 0 ] || return 1
++	IFS=: read -r public_ap_setting has_suffix raw_suffix <<EOF
++$parsed
++EOF
++	[ "$public_ap_setting" = 1 ] || return 0
++	if wifi5g_roaming_active; then
++		[ "$has_suffix" = 0 ]
++	else
++		public_ssid_custom=$has_suffix
++		if [ "$has_suffix" = 1 ]; then
++			public_ssid_suffix=$(uhttpd -d "$raw_suffix") || return 1
++			# Count UTF-8 code points (excluding continuation bytes), like the form limit.
++			[ "$(printf '%s' "$public_ssid_suffix" | LC_ALL=C tr -d '\200-\277' | wc -c)" -le 15 ]
++		fi
++	fi
++}
++
 +parse_outdoor_mesh_post()
 +{
 +	# process_query strips characters and takes the last duplicate. Check the
-+	# original fields instead: the experiment only accepts exact form values.
++	# original fields instead: only accept exact form values.
 +	printf '%s' "$QUERY_STRING" | awk '
 +		BEGIN { RS="&" }
 +		{
 +			name=$0; sub(/=.*/, "", name)
-+			if (name ~ /^form_wifi_outdoor_mesh(_(present|channel|ap))?$/) {
-+				++experimental
++			if (name ~ /^form_wifi_outdoor_mesh(_(present|width|channel|ap))?$/) {
++				++mesh_fields
 +				if (!index($0,"=")) bad=1
 +			}
-+			if (name ~ /^form_wifi_(outdoor_mesh(_(present|channel|ap))?|indoor)$/ || name == "form_wifi5g_mode") {
++			if (name ~ /^form_wifi_(outdoor_mesh(_(present|width|channel|ap))?|indoor)$/ || name == "form_wifi5g_mode") {
 +				++seen[name]
 +				value[name]=substr($0,length(name)+2)
 +			}
 +		}
 +		END {
-+			if (!experimental) { print "legacy"; exit }
++			if (!mesh_fields) { print "legacy"; exit }
 +			for (name in seen) if (seen[name] > 1) bad=1
 +			if (bad || value["form_wifi_outdoor_mesh_present"] !~ /^1$/ || value["form_wifi5g_mode"] != "normal" ||
 +			    (seen["form_wifi_indoor"] && value["form_wifi_indoor"] !~ /^0$/)) exit 1
 +			if (!seen["form_wifi_outdoor_mesh"]) {
-+				if (seen["form_wifi_outdoor_mesh_channel"] || seen["form_wifi_outdoor_mesh_ap"]) exit 1
++				if (seen["form_wifi_outdoor_mesh_width"] || seen["form_wifi_outdoor_mesh_channel"] ||
++				    seen["form_wifi_outdoor_mesh_ap"]) exit 1
 +				print "0"; exit
 +			}
++			width=value["form_wifi_outdoor_mesh_width"]
 +			channel=value["form_wifi_outdoor_mesh_channel"]
-+			ap=(seen["form_wifi_outdoor_mesh_ap"] ? value["form_wifi_outdoor_mesh_ap"] : "0")
-+			if (value["form_wifi_outdoor_mesh"] !~ /^1$/ || channel !~ /^[1-9][0-9][0-9]?$/ || ap !~ /^0$/) exit 1
-+			print "1", channel, ap
++			# The old mesh-only form sent a fixed 0; accept it but do not use it.
++			if (value["form_wifi_outdoor_mesh"] !~ /^1$/ || width !~ /^(20|40)$/ ||
++			    channel !~ /^[1-9][0-9]?[0-9]?$/ ||
++			    (seen["form_wifi_outdoor_mesh_ap"] && value["form_wifi_outdoor_mesh_ap"] != "0")) exit 1
++			print "1", width, channel
 +		}'
 +}
 +
@@ -200,107 +391,282 @@
 +	# Output consists only of the legacy sentinel or validated decimal values.
 +	set -- $parsed
 +	outdoor_mesh_setting=$1
-+	outdoor_mesh_channel=$2
-+	outdoor_mesh_ap=$3
++	outdoor_mesh_width=$2
++	outdoor_mesh_channel=$3
 +	[ "$outdoor_mesh_setting" = legacy ] && return 0
 +	[ "$outdoor_mesh_capable" = 1 ] && [ "$form_wifi5g_mode" = normal ] || return 1
-+	case "$form_wifi_indoor" in ''|0) ;; *) return 1 ;; esac
-+	[ "$outdoor_mesh_setting" = 0 ] ||
-+		ddmesh_outdoor_mesh_channel_valid "$wifi_status_radio5g_phy" "$outdoor_mesh_channel"
++	[ "$wifi5g_indoor_setting" = 0 ] || return 1
++	[ "$outdoor_mesh_setting" = 0 ] && return 0
++	[ "${wifi_status_radio5g_mode_mesh:-0}" -gt 0 ] &&
++		ddmesh_outdoor_mesh_channel_valid "$wifi_status_radio5g_phy" "$outdoor_mesh_channel" "$outdoor_mesh_width"
 +}
  
  cat<<EOF
  <h2>$TITLE</h2>
-@@ -89,7 +144,25 @@
- 		obj = document.getElementById('div_wifi5g_mode_normal').style.display = 'none';
- 		obj = document.getElementById('div_wifi5g_mode_client').style.display = 'block';
- 	}
+@@ -59,11 +204,14 @@
+ range=$(uci -q get ddmesh.network.wifi_channels_5g_outdoor)
+ wifi_5g_channels_min="${range%-*}"
+ wifi_5g_channels_max="${range#*-}"
++indoor_saved="$(uci -q get ddmesh.network.wifi_indoor_5g)"
+ cat<<EOM
+ <div id="status"></div>
+ <script type="text/javascript">
+ function enable_private_wifi(s) {
+-	var c=document.getElementsByName('form_wifi3_enabled')[0].checked;
++	var toggle = document.getElementById('id_wifi3_enabled');
++	if (!toggle) return;
++	var c = toggle.checked;
+ 	document.getElementsByName('form_wifi3_ssid')[0].disabled= !c;
+ 	document.getElementsByName('form_wifi3_security')[0].disabled= !c;
+ 	enable_wifi_security(s);
+@@ -77,10 +225,13 @@
+ {
+ 	var k = document.getElementById('wifi3_key');
+ 	//use textContent because innerText is empty when div is invisible
+-	document.getElementById('id_wifi3_key').value = k.textContent;
++	var field = document.getElementById('id_wifi3_key');
++	if (field) field.value = k.textContent;
+ }
+ function checkInput()
+ {
++	var group = document.getElementById('group_wifi_private');
++	if (!group || group.disabled) return true;
+ 	var enabled = document.getElementById('id_wifi3_enabled').checked;
+ 	var security = document.getElementById('id_wifi3_security').checked;
+ 
+@@ -102,22 +253,65 @@
+ }
+ function fold_mode()
+ {
+-	if(document.getElementById('radio_wifi5g_mode_disabled').checked)
+-	{
+-		obj = document.getElementById('div_wifi5g_mode_normal').style.display = 'none';
+-		obj = document.getElementById('div_wifi5g_mode_client').style.display = 'none';
+-	}
+-	if(document.getElementById('radio_wifi5g_mode_normal').checked)
+-	{
+-		obj = document.getElementById('div_wifi5g_mode_normal').style.display = 'block';
+-		obj = document.getElementById('div_wifi5g_mode_client').style.display = 'none';
++	var normal = document.getElementById('radio_wifi5g_mode_normal').checked;
++	var client = document.getElementById('radio_wifi5g_mode_client').checked;
++	document.getElementById('div_wifi5g_mode_normal').style.display = normal ? 'block' : 'none';
++	document.getElementById('div_wifi5g_mode_client').style.display = client ? 'block' : 'none';
 +	fold_outdoor_mesh();
- 	return false;
++	return false;
++}
++function fold_wifi5g_public()
++{
++	var ap = document.getElementById('id_wifi_public_ap');
++	if (!ap) return;
++	var custom = document.getElementById('id_wifi_custom_essid');
++	custom.disabled = !ap.checked || custom.getAttribute('data-roaming') === '1';
++	document.getElementById('id_wifi_ap_ssid').disabled = custom.disabled || !custom.checked;
 +}
 +function fold_outdoor_mesh()
 +{
++	var normal = document.getElementById('radio_wifi5g_mode_normal').checked;
++	var inside = document.getElementById('id_wifi_location_inside');
++	var outside = document.getElementById('id_wifi_location_outside');
++	inside.disabled = outside.disabled = !normal;
++	document.getElementById('row_indoor_channel').hidden = !normal || !inside.checked;
++	var outdoor = normal && outside.checked;
 +	var mesh = document.getElementById('id_outdoor_mesh');
-+	if (!mesh) return;
-+	var outdoor = document.getElementById('radio_wifi5g_mode_normal').checked &&
-+		!document.getElementById('id_wifi_indoor').checked;
-+	var active = outdoor && mesh.checked;
-+	mesh.disabled = !outdoor;
-+	document.getElementById('id_outdoor_mesh_present').disabled = !outdoor;
-+	document.getElementById('row_outdoor_mesh').style.display = outdoor ? '' : 'none';
-+	document.getElementById('row_outdoor_mesh_options').style.display = active ? '' : 'none';
-+	document.getElementById('id_outdoor_mesh_channel').disabled = !active;
-+	document.getElementById('id_outdoor_mesh_ap').disabled = !active;
-+	document.getElementById('row_outdoor_range').style.display = active ? 'none' : '';
-+	document.getElementsByName('form_wifi_channels_lower')[0].disabled = active;
-+	document.getElementsByName('form_wifi_channels_upper')[0].disabled = active;
++	var active = outdoor && mesh && mesh.checked;
++	if (mesh) {
++		mesh.disabled = !outdoor;
++		document.getElementById('id_outdoor_mesh_present').disabled = !outdoor;
++		document.getElementById('row_outdoor_mesh').hidden = !outdoor;
++		document.getElementById('row_outdoor_mesh_options').hidden = !active;
++		document.getElementById('id_outdoor_mesh_width_20').disabled = !active;
++		document.getElementById('id_outdoor_mesh_width_40').disabled = !active;
++		document.getElementById('id_outdoor_mesh_channel').disabled = !active;
++		filter_outdoor_mesh_channels();
+ 	}
+-	if(document.getElementById('radio_wifi5g_mode_client').checked)
+-	{
+-		obj = document.getElementById('div_wifi5g_mode_normal').style.display = 'none';
+-		obj = document.getElementById('div_wifi5g_mode_client').style.display = 'block';
++	var autoRange = outdoor && !active;
++	document.getElementById('row_outdoor_range').hidden = !autoRange;
++	document.getElementsByName('form_wifi_channels_lower')[0].disabled = !autoRange;
++	document.getElementsByName('form_wifi_channels_upper')[0].disabled = !autoRange;
++	var publicAP = document.getElementById('group_wifi_public');
++	var privateAP = document.getElementById('group_wifi_private');
++	if (publicAP) publicAP.hidden = publicAP.disabled = !normal;
++	if (privateAP) privateAP.hidden = privateAP.disabled = !normal;
++	fold_wifi5g_public();
++}
++function filter_outdoor_mesh_channels()
++{
++	var width = document.getElementById('id_outdoor_mesh_width_40').checked ? '40' : '20';
++	var channels = document.getElementById('id_outdoor_mesh_channel');
++	var available = false;
++	for (var i = 1; i < channels.options.length; i++) {
++		var option = channels.options[i];
++		var matches = option.getAttribute('data-width') === width;
++		option.hidden = option.disabled = !matches;
++		if (matches) available = true;
+ 	}
+-	return false;
++	if (channels.selectedIndex < 0 || channels.options[channels.selectedIndex].disabled)
++		channels.selectedIndex = 0;
++	document.getElementById('id_outdoor_mesh_no_channel').hidden = available;
  }
  </script>
  
-@@ -171,12 +244,12 @@
+@@ -198,31 +392,81 @@
+ <table>
  <tr><td colspan="2"><hr size=1></td></tr>
  <tr>
- <th>Router steht im Haus (Indoor):</th>
+-<th>Router steht im Haus (Indoor):</th>
 -<td><input name="form_wifi_indoor" type="checkbox" value="1" $(if [ "$(uci -q get ddmesh.network.wifi_indoor_5g)" = 1 ];then echo 'checked="checked"';fi) ></td>
-+<td><input id="id_wifi_indoor" name="form_wifi_indoor" type="checkbox" value="1" onchange="fold_outdoor_mesh()" $(if [ "$(uci -q get ddmesh.network.wifi_indoor_5g)" = 1 ];then echo 'checked="checked"';fi) ></td>
- </tr>
- <tr><th></th>
+-</tr>
+-<tr><th></th>
++<th>Standort:</th>
  <td>
- <font color="red">Einstellung darf nur gesetzt werden, wenn Router innerhalb eines Gebäudes steht!</font><br/>
+-<font color="red">Einstellung darf nur gesetzt werden, wenn Router innerhalb eines Gebäudes steht!</font><br/>
 -Outdoor: automatische Kanalwahl aus Bereich f&uuml;r Outdoor; nur Access-Point<br/>
-+Outdoor (Standard): automatische Kanalwahl aus Bereich f&uuml;r Outdoor; nur Access-Point<br/>
- Indoor: fester Kanal; AccessPoint $([ "$wifi_status_radio5g_mode_mesh" -gt 0 ] && echo "und Mesh 802.11s")
+-Indoor: fester Kanal; AccessPoint $([ "$wifi_status_radio5g_mode_mesh" -gt 0 ] && echo "und Mesh 802.11s")
++<label><input type="radio" name="form_wifi_location" id="id_wifi_location_inside" value="inside" onchange="fold_outdoor_mesh()" $([ "$indoor_saved" = 1 ] && echo checked) disabled> Innen</label>
++<label><input type="radio" name="form_wifi_location" id="id_wifi_location_outside" value="outside" onchange="fold_outdoor_mesh()" $([ "$indoor_saved" != 1 ] && echo checked) disabled> Au&szlig;en</label>
  </td>
  </tr>
-@@ -189,7 +262,46 @@
- <td><input name="form_wifi_channel" size="32" type="text" value="$(uci -q get ddmesh.network.wifi_channel_5g)" disabled></td>
+-<tr><th></th><td></td></tr>
+-<tr><th>Meshing:</th>
+-<td>$(if [ "$wifi_status_radio5g_mode_mesh" -gt 0 ]; then echo "m&ouml;glich"; else echo "nicht unterst&uuml;tzt"; fi)</td>
++<tr id="row_indoor_channel" hidden><th>Indoor-Kanal:</th>
++<td><input name="form_wifi_channel" size="32" type="text" value="$(uci -q get ddmesh.network.wifi_channel_5g)" disabled><br>
++Fester Kanal$(if [ "${wifi_status_radio5g_mode_mesh:-0}" -gt 0 ]; then printf '%s' ' mit Mesh (802.11s)'; fi).</td>
  </tr>
  
--<tr>
+-<tr><th>Indoor-Kanal:</th>
+-<td><input name="form_wifi_channel" size="32" type="text" value="$(uci -q get ddmesh.network.wifi_channel_5g)" disabled></td>
 +EOM
 +if [ "$outdoor_mesh_capable" = 1 ]; then
 +	mesh_checked=""
 +	[ "$(uci -q get ddmesh.network.wifi_outdoor_mesh_5g)" = 1 ] && mesh_checked="checked"
 +	mesh_channel=$(uci -q get ddmesh.network.wifi_outdoor_mesh_channel_5g)
-+	mesh_channels=$(ddmesh_outdoor_mesh_channels "$wifi_status_radio5g_phy") || mesh_channels=""
++	mesh_width=$(uci -q get ddmesh.network.wifi_outdoor_mesh_width_5g)
++	case "$mesh_width" in 40) ;; *) mesh_width=20 ;; esac
++	mesh_channels20=""
++	mesh_channels40=""
++	mesh_country_status=""
++	if [ "${wifi_status_radio5g_mode_mesh:-0}" -gt 0 ]; then
++		mesh_channels20=$(ddmesh_outdoor_mesh_channels "$wifi_status_radio5g_phy" 20) || mesh_channels20=""
++		mesh_channels40=$(ddmesh_outdoor_mesh_channels "$wifi_status_radio5g_phy" 40) || mesh_channels40=""
++		mesh_country_status=$(ddmesh_outdoor_mesh_channels "$wifi_status_radio5g_phy" 20 status)
++	fi
 +	cat <<EOM
-+<tr id="row_outdoor_mesh" style="display:none">
-+<th>Experimentelles Outdoor-Mesh:</th>
++<tr id="row_outdoor_mesh" hidden>
++<th>Outdoor-Mesh:</th>
 +<td>
 +<input type="hidden" name="form_wifi_outdoor_mesh_present" id="id_outdoor_mesh_present" value="1" disabled>
 +<label><input name="form_wifi_outdoor_mesh" id="id_outdoor_mesh" type="checkbox" value="1" onchange="fold_outdoor_mesh()" $mesh_checked disabled> 802.11s im Au&szlig;enbetrieb aktivieren</label><br>
-+<strong>Nur f&uuml;r Labortests; nicht f&uuml;r den produktiven Betrieb.</strong><br>
-+Fester Kanal mit HT20, keine automatische Kanalwahl. Die regulatorischen Vorgaben und DFS bleiben aktiv.
++Fester Kanal, keine automatische Kanalwahl. Die regulatorischen Vorgaben und DFS bleiben aktiv.
 +Bei DFS-Kanalpr&uuml;fung oder Radarerkennung ist der Funkbetrieb ggf. nicht verf&uuml;gbar.
++$(if [ "$mesh_country_status" = pending ]; then printf '%s' '<br>Die konfigurierte L&auml;ndereinstellung ist am Funkger&auml;t noch nicht aktiv.'; fi)
 +</td>
-+</tr>
-+<tr id="row_outdoor_mesh_options" style="display:none">
-+<th><label for="id_outdoor_mesh_channel">Outdoor-Mesh-Kanal (HT20):</label></th>
+ </tr>
+-
+-<tr>
++<tr id="row_outdoor_mesh_options" hidden>
++<th>Outdoor-Mesh-Funkeinstellungen:</th>
 +<td>
++Kanalbreite:
++<label><input type="radio" name="form_wifi_outdoor_mesh_width" id="id_outdoor_mesh_width_20" value="20" onchange="filter_outdoor_mesh_channels()" $([ "$mesh_width" = 20 ] && echo checked) disabled> 20 MHz (HT20)</label>
++<label><input type="radio" name="form_wifi_outdoor_mesh_width" id="id_outdoor_mesh_width_40" value="40" onchange="filter_outdoor_mesh_channels()" $([ "$mesh_width" = 40 ] && echo checked) disabled> 40 MHz (HT40)</label><br>
++<label for="id_outdoor_mesh_channel">Outdoor-Mesh-Kanal:</label>
 +<select name="form_wifi_outdoor_mesh_channel" id="id_outdoor_mesh_channel" disabled required>
 +<option value="">Bitte Kanal w&auml;hlen</option>
 +EOM
-+	for channel in $mesh_channels; do
-+		case "$channel" in [1-9][0-9]|[1-9][0-9][0-9]) ;; *) continue ;; esac
++	for channel in $mesh_channels20; do
 +		selected=""
-+		[ "$channel" = "$mesh_channel" ] && selected="selected"
-+		printf '<option value="%s" %s>%s</option>\n' "$channel" "$selected" "$channel"
++		[ "$mesh_width" = 20 ] && [ "$channel" = "$mesh_channel" ] && selected="selected"
++		printf '<option value="%s" data-width="20" %s>%s</option>\n' "$channel" "$selected" "$channel"
 +	done
++	while read -r primary secondary htmode; do
++		[ -n "$primary" ] || continue
++		selected=""
++		[ "$mesh_width" = 40 ] && [ "$primary" = "$mesh_channel" ] && selected="selected"
++		printf '<option value="%s" data-width="40" %s>%s (Prim&auml;r) + %s (Sekund&auml;r)</option>\n' "$primary" "$selected" "$primary" "$secondary"
++	done <<EOF
++$mesh_channels40
++EOF
 +	cat <<EOM
-+</select>
-+<input type="hidden" name="form_wifi_outdoor_mesh_ap" id="id_outdoor_mesh_ap" value="0" disabled>
-+&ouml;ffentlicher und privater AP sind in diesem Mesh-Testbuild aus.
-+$([ -z "$mesh_channels" ] && echo '<br>Kein zul&auml;ssiger Outdoor-Mesh-Kanal ermittelt.')
++</select><br>
++Aktivierte Access Points nutzen denselben festen Kanal und dieselbe Kanalbreite.
++<span id="id_outdoor_mesh_no_channel" hidden><br>Kein zul&auml;ssiger Outdoor-Mesh-Kanal f&uuml;r diese Kanalbreite ermittelt.</span>
 +</td>
 +</tr>
 +EOM
 +fi
 +cat <<EOM
-+<tr id="row_outdoor_range">
++<tr id="row_outdoor_range" hidden>
  <th>Outdoor-Kanalbereich:</th>
  <td>
- <input name="form_wifi_channels_lower" size="15" type="number" min="$(uci -q get ddmesh.network.wifi_ch_5g_outdoor_min)" max="$(uci -q get ddmesh.network.wifi_ch_5g_outdoor_max)" step="4" value="$wifi_5g_channels_min">
-@@ -238,7 +350,7 @@
+-<input name="form_wifi_channels_lower" size="15" type="number" min="$(uci -q get ddmesh.network.wifi_ch_5g_outdoor_min)" max="$(uci -q get ddmesh.network.wifi_ch_5g_outdoor_max)" step="4" value="$wifi_5g_channels_min">
++<input name="form_wifi_channels_lower" size="15" type="number" disabled min="$(uci -q get ddmesh.network.wifi_ch_5g_outdoor_min)" max="$(uci -q get ddmesh.network.wifi_ch_5g_outdoor_max)" step="4" value="$wifi_5g_channels_min">
+ -
+-<input name="form_wifi_channels_upper" size="15" type="number" min="$(uci -q get ddmesh.network.wifi_ch_5g_outdoor_min)" max="$(uci -q get ddmesh.network.wifi_ch_5g_outdoor_max)" step="4" value="$wifi_5g_channels_max">
++<input name="form_wifi_channels_upper" size="15" type="number" disabled min="$(uci -q get ddmesh.network.wifi_ch_5g_outdoor_min)" max="$(uci -q get ddmesh.network.wifi_ch_5g_outdoor_max)" step="4" value="$wifi_5g_channels_max">
+ </td>
+ </tr>
+ 
+@@ -234,15 +478,33 @@
+ </tr>
+ <tr><td></td><td><font color="red">Falsche oder zu hohe Werte k&ouml;nnen den Router zerst&ouml;ren!</font></td></tr>
+ 
+-<tr><th></th><td></td></tr>
+-<tr><th>Access-Point-SSID:</th>
+-<TD class="nowrap">$(uci -q get wireless.wifi2_5g.ssid)</TD>
+-</tr>
+-
++</table>
+ EOM
+-if [ "$wifi_status_radio5g_mode_ap" -gt 1 ]; then
++if [ "${wifi_status_radio5g_mode_ap:-0}" -gt 0 ]; then
++	public_checked=checked
++	[ "$(uci -q get ddmesh.network.wifi_public_ap_5g)" != 0 ] || public_checked=''
++	roaming=0
++	wifi5g_roaming_active && roaming=1
++	current_ssid=$(uci -q get wireless.wifi2_5g.ssid)
++	cat <<EOM
++<fieldset id="group_wifi_public" disabled hidden>
++<legend>&Ouml;ffentlicher Access Point</legend>
++<input type="hidden" name="form_wifi_public_ap_present" value="1">
++<label><input id="id_wifi_public_ap" type="checkbox" name="form_wifi_public_ap" value="1" onchange="fold_wifi5g_public()" $public_checked> &Ouml;ffentlichen 5-GHz-Access-Point aktivieren</label><br>
++<label for="id_wifi_ap_ssid">Access-Point-SSID:</label>
++<input type="text" size="20" value="$(wifi5g_escape_html "Freifunk $(uci -q get ddmesh.system.community) 5G:")" disabled>
++<label><input id="id_wifi_custom_essid" type="checkbox" name="form_wifi_custom_essid" value="1" data-roaming="$roaming" onchange="fold_wifi5g_public()" $([ "$(uci -q get ddmesh.network.custom_essid)" = 1 ] && echo checked) disabled> SSID-Zusatz verwenden</label>
++<input id="id_wifi_ap_ssid" type="text" size="23" maxlength="15" name="form_wifi_ap_ssid" value="$(wifi5g_escape_html "$(uci -q get ddmesh.network.essid_ap)")" disabled><br>
++<b>Aktuelle SSID:</b> $(if [ -n "$current_ssid" ]; then wifi5g_escape_html "$current_ssid"; else printf '%s' 'nicht verf&uuml;gbar'; fi)<br>
++Der SSID-Zusatz gilt auch f&uuml;r 2,4 GHz und ist nur bei deaktiviertem Roaming m&ouml;glich.
++</fieldset>
++EOM
++fi
++if [ "${wifi_status_radio5g_mode_ap:-0}" -gt 1 ]; then
+ cat <<EOM
+-<tr><td colspan="2"><hr size=1></td></tr>
++<fieldset id="group_wifi_private" disabled hidden>
++<legend>Privater Access Point</legend>
++<table>
+ <tr><th>Aktiviere privates WiFi:</th>
+ <td><INPUT onchange="enable_private_wifi();" id="id_wifi3_enabled" NAME="form_wifi3_enabled" TYPE="CHECKBOX" VALUE="1"$(if [ "$(uci -q get ddmesh.network.wifi3_5g_enabled)" = "1" ];then echo ' checked="checked"';fi)>Erlaubt es, ein zusätzliches privates WiFi zu aktivieren.</td></tr>
+ <tr><th>SSID:</th>
+@@ -257,10 +519,11 @@
+ <input name="form_wifi3_network" type="radio" value="lan" $checked_lan>LAN
+ <input name="form_wifi3_network" type="radio" value="wan" $checked_wan>WAN
+ </td></tr>
++</table>
++</fieldset>
+ EOM
+ fi
+ cat <<EOM
+-</table>
+ </div>
+ 
+ EOM
+@@ -294,7 +557,7 @@
  <table>
  <tr><td colspan="2">&nbsp;</td></tr>
  <tr>
@@ -309,52 +675,106 @@
  </tr>
  </table>
  
-@@ -331,17 +443,33 @@
- 
- else #query string
- 
--	if [ -n "$form_wifi_submit" ]; then
--
-+	if [ "$WIFI5G_REQUEST_METHOD" != POST ] || [ -z "$form_wifi_submit" ]; then
-+		notebox "Es wurden keine Einstellungen ge&auml;ndert."
+@@ -364,38 +627,75 @@
+ 		notebox "Es wurden keine Einstellungen ge&auml;ndert."
+ 	elif ! validate_art_profile_post; then
+ 		notebox "Ung&uuml;ltiges oder nicht unterst&uuml;tztes ART-Profil. Es wurden keine Einstellungen ge&auml;ndert."
++	elif ! validate_wifi5g_location_post; then
++		notebox "Ung&uuml;ltiger WLAN-Modus oder Standort. Es wurden keine Einstellungen ge&auml;ndert."
 +	elif ! validate_outdoor_mesh_post; then
 +		notebox "Ung&uuml;ltige oder nicht unterst&uuml;tzte Outdoor-Mesh-Einstellung. Es wurden keine Einstellungen ge&auml;ndert."
-+	else
- 		[ -z "$form_wifi_txpower" ] && form_wifi_txpower="$(uci -q get ddmesh.network.wifi_txpower_5g)"
- 
- 		uci set ddmesh.network.wifi5g_mode="$form_wifi5g_mode"
- 		uci set ddmesh.network.wifi_txpower_5g="$form_wifi_txpower"
- 		uci set ddmesh.network.wifi_indoor_5g="$form_wifi_indoor"
+ 	else
+-
+-		[ -z "$form_wifi_txpower" ] && form_wifi_txpower="$(uci -q get ddmesh.network.wifi_txpower_5g)"
+-
+-		uci set ddmesh.network.wifi5g_mode="$form_wifi5g_mode"
+-		uci set ddmesh.network.wifi_txpower_5g="$form_wifi_txpower"
+-		uci set ddmesh.network.wifi_indoor_5g="$form_wifi_indoor"
 -		if [ "$form_wifi_channels_lower" -gt "$form_wifi_channels_upper" ]; then
 -			uci set ddmesh.network.wifi_channels_5g_outdoor="$form_wifi_channels_upper-$form_wifi_channels_lower"
 -		else
 -			uci set ddmesh.network.wifi_channels_5g_outdoor="$form_wifi_channels_lower-$form_wifi_channels_upper"
-+		case "$outdoor_mesh_setting" in
-+		1)
-+			uci set ddmesh.network.wifi_outdoor_mesh_5g=1
-+			uci set ddmesh.network.wifi_outdoor_mesh_channel_5g="$outdoor_mesh_channel"
-+			uci set ddmesh.network.wifi_outdoor_mesh_ap_5g="$outdoor_mesh_ap"
-+			;;
-+		0)
-+			# Retain the last fixed channel and public AP choice for future use.
-+			uci set ddmesh.network.wifi_outdoor_mesh_5g=0
-+			;;
-+		esac
-+		if [ "$outdoor_mesh_setting" != 1 ] && [ -n "$form_wifi_channels_lower" ] && [ -n "$form_wifi_channels_upper" ]; then
-+			if [ "$form_wifi_channels_lower" -gt "$form_wifi_channels_upper" ]; then
-+				uci set ddmesh.network.wifi_channels_5g_outdoor="$form_wifi_channels_upper-$form_wifi_channels_lower"
-+			else
-+				uci set ddmesh.network.wifi_channels_5g_outdoor="$form_wifi_channels_lower-$form_wifi_channels_upper"
++		outdoor_mesh_active=0
++		if [ "$outdoor_mesh_setting" = 1 ] ||
++		   { [ "$outdoor_mesh_setting" = legacy ] && [ "$outdoor_mesh_capable" = 1 ] &&
++		     [ "$form_wifi5g_mode" = normal ] && [ "$wifi5g_indoor_setting" = 0 ] &&
++		     [ "$(uci -q get ddmesh.network.wifi_outdoor_mesh_5g)" = 1 ]; }; then
++			outdoor_mesh_active=1
+ 		fi
++		if ! validate_wifi5g_public_post; then
++			notebox "Ung&uuml;ltige oder nicht unterst&uuml;tzte Einstellung f&uuml;r den &ouml;ffentlichen Access Point. Es wurden keine Einstellungen ge&auml;ndert."
++		else
++			[ -z "$form_wifi_txpower" ] && form_wifi_txpower="$(uci -q get ddmesh.network.wifi_txpower_5g)"
+ 
+-		uci set ddmesh.network.wifi3_5g_enabled="$form_wifi3_enabled"
+-		# avoid clearing values when disabled
+-		if [ "$form_wifi3_enabled" = 1 ]; then
+-			uci set ddmesh.network.wifi3_5g_network="$form_wifi3_network"
+-			uci set ddmesh.network.wifi3_5g_security="$form_wifi3_security"
+-			uci set credentials.wifi_5g.private_ssid="$(uhttpd -d "$form_wifi3_ssid")"
+-			uci set credentials.wifi_5g.private_key="$(uhttpd -d "$form_wifi3_key")"
++			uci set ddmesh.network.wifi5g_mode="$form_wifi5g_mode"
++			uci set ddmesh.network.wifi_txpower_5g="$form_wifi_txpower"
++			if [ "$form_wifi5g_mode" = normal ]; then
++				uci set ddmesh.network.wifi_indoor_5g="$wifi5g_indoor_setting"
 +			fi
++			[ "$public_ap_setting" = legacy ] || uci set ddmesh.network.wifi_public_ap_5g="$public_ap_setting"
++			if [ "$public_ssid_custom" != legacy ]; then
++				uci set ddmesh.network.custom_essid="$public_ssid_custom"
++				[ "$public_ssid_custom" = 0 ] || uci set ddmesh.network.essid_ap="$public_ssid_suffix"
++			fi
++			case "$outdoor_mesh_setting" in
++			1)
++				uci set ddmesh.network.wifi_outdoor_mesh_5g=1
++				uci set ddmesh.network.wifi_outdoor_mesh_width_5g="$outdoor_mesh_width"
++				uci set ddmesh.network.wifi_outdoor_mesh_channel_5g="$outdoor_mesh_channel"
++				;;
++			0)
++				# Retain the last fixed channel and width.
++				uci set ddmesh.network.wifi_outdoor_mesh_5g=0
++				;;
++			esac
++			if [ "$form_wifi5g_mode" = normal ] && [ "$wifi5g_indoor_setting" = 0 ] && [ "$outdoor_mesh_active" = 0 ] &&
++			   [ -n "$form_wifi_channels_lower" ] && [ -n "$form_wifi_channels_upper" ]; then
++				if [ "$form_wifi_channels_lower" -gt "$form_wifi_channels_upper" ]; then
++					uci set ddmesh.network.wifi_channels_5g_outdoor="$form_wifi_channels_upper-$form_wifi_channels_lower"
++				else
++					uci set ddmesh.network.wifi_channels_5g_outdoor="$form_wifi_channels_lower-$form_wifi_channels_upper"
++				fi
++			fi
++
++			if [ "$form_wifi5g_mode" = normal ] && [ "${wifi_status_radio5g_mode_ap:-0}" -gt 1 ]; then
++				uci set ddmesh.network.wifi3_5g_enabled="$form_wifi3_enabled"
++				# avoid clearing values when disabled
++				if [ "$form_wifi3_enabled" = 1 ]; then
++					uci set ddmesh.network.wifi3_5g_network="$form_wifi3_network"
++					uci set ddmesh.network.wifi3_5g_security="$form_wifi3_security"
++					uci set credentials.wifi_5g.private_ssid="$(uhttpd -d "$form_wifi3_ssid")"
++					uci set credentials.wifi_5g.private_key="$(uhttpd -d "$form_wifi3_key")"
++				fi
++			fi
++
++			uci set ddmesh.network.wificlient_5g_ssid="$(uhttpd -d "$form_wificlient_5g_ssid")"
++			uci set ddmesh.network.wificlient_5g_encryption="$(uhttpd -d "$form_wificlient_5g_encryption")"
++			uci set credentials.wificlient_5g.key="$(uhttpd -d "$form_wificlient_5g_key")"
++			uci set credentials.wificlient_5g.macaddr="$(uhttpd -d "$form_wificlient_5g_macaddr")"
++
++			[ -z "$art_profile_setting" ] || uci set ddmesh.network.wifi5g_art_profile="$art_profile_setting"
++			uci set ddmesh.boot.boot_step=2
++			uci commit
++			notebox "Die ge&auml;nderten Einstellungen wurden &uuml;bernommen. Die Einstellungen sind erst beim n&auml;chsten <A HREF="reset.cgi">Neustart</A> aktiv."
  		fi
  
- 		uci set ddmesh.network.wifi3_5g_enabled="$form_wifi3_enabled"
-@@ -362,8 +490,6 @@
- 		uci commit
- 		notebox "Die ge&auml;nderten Einstellungen wurden &uuml;bernommen. Die Einstellungen sind erst beim n&auml;chsten <A HREF="reset.cgi">Neustart</A> aktiv."
- 
--	else #submit
--		notebox "Es wurden keine Einstellungen ge&auml;ndert."
+-		uci set ddmesh.network.wificlient_5g_ssid="$(uhttpd -d "$form_wificlient_5g_ssid")"
+-		uci set ddmesh.network.wificlient_5g_encryption="$(uhttpd -d "$form_wificlient_5g_encryption")"
+-		uci set credentials.wificlient_5g.key="$(uhttpd -d "$form_wificlient_5g_key")"
+-		uci set credentials.wificlient_5g.macaddr="$(uhttpd -d "$form_wificlient_5g_macaddr")"
+-
+-		[ -z "$art_profile_setting" ] || uci set ddmesh.network.wifi5g_art_profile="$art_profile_setting"
+-		uci set ddmesh.boot.boot_step=2
+-		uci commit
+-		notebox "Die ge&auml;nderten Einstellungen wurden &uuml;bernommen. Die Einstellungen sind erst beim n&auml;chsten <A HREF="reset.cgi">Neustart</A> aktiv."
+-
  	fi #submit
  
  fi #query string

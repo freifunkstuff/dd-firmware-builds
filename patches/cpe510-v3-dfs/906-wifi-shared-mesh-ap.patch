@@ -1,0 +1,25 @@
+Subject: wifi: permit standard AP VIFs alongside the fixed mesh
+
+Use the stock OpenWrt hostapd and supplicant setup and event handling.
+
+diff --git a/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh b/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
+index 7f106e4..8549eb4 100755
+--- a/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
++++ b/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
+@@ -201,12 +201,14 @@ function setup() {
+ 	validate('device', config);
+ 	if (config.ffdd_mesh_dfs_fixed) {
+ 		let vifs = values(data.interfaces);
++		let meshes = filter(vifs, vif => vif.config.mode == 'mesh');
++		let aps = filter(vifs, vif => vif.config.mode == 'ap');
+ 		if (config.band != '5g' || !(config.htmode in [ 'HT20', 'HT40+', 'HT40-' ]) ||
+ 		    !match(`${config.channel}`, /^[1-9][0-9]*$/) ||
+ 		    !match(config.country_code ?? '', /^[A-Z]{2}$/) ||
+-		    length(vifs) != 1 || vifs[0].config.mode != 'mesh' ||
++		    length(meshes) != 1 || length(aps) > 2 || length(vifs) != 1 + length(aps) ||
+ 		    system('wpa_supplicant -vmesh')) {
+-			log('ffdd_mesh_dfs_fixed requires 5 GHz HT20/HT40+/HT40-, a fixed channel, a country and one mesh VIF with mesh-capable wpad');
++			log('ffdd_mesh_dfs_fixed requires 5 GHz HT20/HT40+/HT40-, a fixed channel, a country and one mesh VIF with up to two AP VIFs and mesh-capable wpad');
+ 			netifd.set_retry(false);
+ 			return 1;
+ 		}

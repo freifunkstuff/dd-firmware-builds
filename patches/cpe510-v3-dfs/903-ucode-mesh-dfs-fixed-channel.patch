@@ -1,7 +1,7 @@
-Subject: wifi: add an opt-in fixed-channel HT20 DFS mesh-only backend
+Subject: wifi: support opt-in fixed-channel outdoor HT20/HT40 DFS mesh
 
 diff --git a/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh b/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
-index 6230f90..66b21be 100755
+index 6230f90..7f106e4 100755
 --- a/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
 +++ b/package/network/config/wifi-scripts/files-ucode/lib/netifd/wireless/mac80211.sh
 @@ -199,6 +199,18 @@ function setup() {
@@ -10,12 +10,12 @@ index 6230f90..66b21be 100755
  	validate('device', config);
 +	if (config.ffdd_mesh_dfs_fixed) {
 +		let vifs = values(data.interfaces);
-+		if (config.band != '5g' || config.htmode != 'HT20' ||
++		if (config.band != '5g' || !(config.htmode in [ 'HT20', 'HT40+', 'HT40-' ]) ||
 +		    !match(`${config.channel}`, /^[1-9][0-9]*$/) ||
 +		    !match(config.country_code ?? '', /^[A-Z]{2}$/) ||
 +		    length(vifs) != 1 || vifs[0].config.mode != 'mesh' ||
 +		    system('wpa_supplicant -vmesh')) {
-+			log('ffdd_mesh_dfs_fixed requires 5 GHz HT20, a fixed channel, a country and one mesh VIF with mesh-capable wpad');
++			log('ffdd_mesh_dfs_fixed requires 5 GHz HT20/HT40+/HT40-, a fixed channel, a country and one mesh VIF with mesh-capable wpad');
 +			netifd.set_retry(false);
 +			return 1;
 +		}
@@ -39,69 +39,120 @@ index 0697e65..99a69d3 100755
  			"description": "Distance between the ap and the furthest client in meters",
  			"type": "number",
 diff --git a/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/supplicant.uc b/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/supplicant.uc
-index 2fad26d..2248b4b 100755
+index 2fad26d..2cda6ab 100755
 --- a/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/supplicant.uc
 +++ b/package/network/config/wifi-scripts/files-ucode/usr/share/ucode/wifi/supplicant.uc
-@@ -96,6 +96,8 @@ function setup_sta(data, config) {
+@@ -96,6 +96,12 @@ function setup_sta(data, config) {
  		network_append('mode', 5);
  
  		set_fixed_freq(data, config);
-+		if (data.ffdd_mesh_dfs_fixed)
++		if (data.ffdd_mesh_dfs_fixed) {
++			let sec = { 'HT20': 0, 'HT40+': 1, 'HT40-': -1 }[data.htmode];
++			config.disable_ht40 = sec == 0;
 +			network_append('mesh_dfs_fixed', 1);
++			network_append('mesh_dfs_fixed_sec', sec);
++		}
  
  		if (config.encryption && config.encryption != 'none')
  			config.key_mgmt = 'SAE';
 diff --git a/package/network/services/hostapd/patches/903-ffdd-fixed-mesh-dfs.patch b/package/network/services/hostapd/patches/903-ffdd-fixed-mesh-dfs.patch
 new file mode 100644
-index 0000000..45855b1
+index 0000000..2724674
 --- /dev/null
 +++ b/package/network/services/hostapd/patches/903-ffdd-fixed-mesh-dfs.patch
-@@ -0,0 +1,97 @@
-+Subject: wpa_supplicant: opt in to a singleton DFS candidate list for HT20 mesh
+@@ -0,0 +1,194 @@
++Subject: wpa_supplicant: pin the outdoor DFS HT20/HT40 mesh chandef
 +
 +diff --git a/wpa_supplicant/config.c b/wpa_supplicant/config.c
-+index 4e49dd9..a8bc2df 100644
++index 4e49dd9..9fa7466 100644
 +--- a/wpa_supplicant/config.c
 ++++ b/wpa_supplicant/config.c
-+@@ -2746,6 +2746,7 @@ static const struct parse_data ssid_fields[] = {
++@@ -2746,6 +2746,8 @@ static const struct parse_data ssid_fields[] = {
 + 	{ INT_RANGE(mixed_cell, 0, 1) },
 + 	{ INT_RANGE(frequency, 0, 70200) },
 + 	{ INT_RANGE(fixed_freq, 0, 1) },
 ++	{ INT_RANGE(mesh_dfs_fixed, 0, 1) },
+++	{ INT_RANGE(mesh_dfs_fixed_sec, -1, 1) },
 + 	{ INT_RANGE(enable_edmg, 0, 1) },
 + 	{ INT_RANGE(edmg_channel, 9, 13) },
 + #ifdef CONFIG_ACS
 +diff --git a/wpa_supplicant/config_file.c b/wpa_supplicant/config_file.c
-+index 9baf573..1e76dfc 100644
++index 9baf573..3b9fc62 100644
 +--- a/wpa_supplicant/config_file.c
 ++++ b/wpa_supplicant/config_file.c
-+@@ -881,6 +881,7 @@ static void wpa_config_write_network(FILE *f, struct wpa_ssid *ssid)
++@@ -881,6 +881,8 @@ static void wpa_config_write_network(FILE *f, struct wpa_ssid *ssid)
 + 	INT(enable_edmg);
 + 	INT(edmg_channel);
 + 	INT(fixed_freq);
 ++	INT(mesh_dfs_fixed);
+++	INT(mesh_dfs_fixed_sec);
 + #ifdef CONFIG_ACS
 + 	INT(acs);
 + #endif /* CONFIG_ACS */
 +diff --git a/wpa_supplicant/config_ssid.h b/wpa_supplicant/config_ssid.h
-+index 8fd3a8b..0a85fd0 100644
++index 8fd3a8b..1e7df69 100644
 +--- a/wpa_supplicant/config_ssid.h
 ++++ b/wpa_supplicant/config_ssid.h
-+@@ -565,6 +565,9 @@ struct wpa_ssid {
++@@ -565,6 +565,11 @@ struct wpa_ssid {
 + 	 */
 + 	int fixed_freq;
 + 
-++	/* Restrict DFS channel selection for an experimental HT20 mesh. */
+++	/* Restrict DFS channel selection for an experimental fixed HT mesh. */
 ++	int mesh_dfs_fixed;
+++	/* Requested HT secondary offset: 0 for HT20, +1/-1 for HT40. */
+++	int mesh_dfs_fixed_sec;
 ++
 + #ifdef CONFIG_ACS
 + 	/**
 + 	 * ACS - Automatic Channel Selection for AP mode
 +diff --git a/wpa_supplicant/mesh.c b/wpa_supplicant/mesh.c
-+index 425298b..5719078 100644
++index 425298b..af324b3 100644
 +--- a/wpa_supplicant/mesh.c
 ++++ b/wpa_supplicant/mesh.c
-+@@ -392,6 +392,11 @@ static int wpa_supplicant_mesh_init(struct wpa_supplicant *wpa_s,
++@@ -241,6 +241,28 @@ static int wpas_mesh_update_freq_params(struct wpa_supplicant *wpa_s)
++ }
++ 
++ 
+++static bool wpas_mesh_fixed_dfs_chan_allowed(const struct hostapd_channel_data *chan)
+++{
+++	return chan &&
+++		!(chan->flag & (HOSTAPD_CHAN_DISABLED | HOSTAPD_CHAN_INDOOR_ONLY)) &&
+++		(!(chan->flag & HOSTAPD_CHAN_NO_IR) ||
+++		 (chan->flag & HOSTAPD_CHAN_RADAR));
+++}
+++
+++
+++static bool wpas_mesh_fixed_dfs_conf_matches(const struct wpa_ssid *ssid,
+++					    const struct hostapd_config *conf)
+++{
+++	u8 channel;
+++
+++	return ieee80211_freq_to_chan(ssid->frequency, &channel) ==
+++		HOSTAPD_MODE_IEEE80211A && conf->channel == channel &&
+++		conf->ieee80211n && !conf->ieee80211ac && !conf->ieee80211ax &&
+++		!conf->ieee80211be &&
+++		conf->secondary_channel == ssid->mesh_dfs_fixed_sec;
+++}
+++
+++
++ static int wpas_mesh_complete(struct wpa_supplicant *wpa_s)
++ {
++ 	struct hostapd_iface *ifmsh = wpa_s->ifmsh;
++@@ -254,6 +276,13 @@ static int wpas_mesh_complete(struct wpa_supplicant *wpa_s)
++ 		return -1;
++ 	}
++ 
+++	if (ssid->mesh_dfs_fixed &&
+++	    (ifmsh->freq != ssid->frequency ||
+++	     !wpas_mesh_fixed_dfs_conf_matches(ssid, ifmsh->conf))) {
+++		wpa_msg(wpa_s, MSG_ERROR, "mesh_dfs_fixed: DFS chandef changed");
+++		return -EINVAL;
+++	}
+++
++ 	/*
++ 	 * Update channel configuration if the channel has changed since the
++ 	 * initial setting, i.e., due to DFS radar detection during CAC.
++@@ -392,6 +421,11 @@ static int wpa_supplicant_mesh_init(struct wpa_supplicant *wpa_s,
 + 	bool is_dfs;
 + 	u8 chan;
 + 
@@ -113,34 +164,72 @@ index 0000000..45855b1
 + 	if (!wpa_s->conf->user_mpm) {
 + 		/* not much for us to do here */
 + 		wpa_msg(wpa_s, MSG_WARNING,
-+@@ -538,6 +543,40 @@ static int wpa_supplicant_mesh_init(struct wpa_supplicant *wpa_s,
++@@ -427,7 +461,7 @@ static int wpa_supplicant_mesh_init(struct wpa_supplicant *wpa_s,
++ 	bss->setup_complete_cb = wpas_mesh_complete_cb;
++ 	bss->setup_complete_cb_ctx = wpa_s;
++ 	frequency = ssid->frequency;
++-	if (frequency != freq->freq &&
+++	if (!ssid->mesh_dfs_fixed && frequency != freq->freq &&
++ 	    frequency == freq->freq + freq->sec_channel_offset * 20) {
++ 		wpa_printf(MSG_DEBUG, "mesh: pri/sec channels switched");
++ 		frequency = freq->freq;
++@@ -503,6 +537,11 @@ static int wpa_supplicant_mesh_init(struct wpa_supplicant *wpa_s,
++ 	is_dfs = ieee80211_is_dfs(ssid->frequency, wpa_s->hw.modes,
++ 				  wpa_s->hw.num_modes);
++ 
+++	if (!is_dfs && ssid->mesh_dfs_fixed && ssid->mesh_dfs_fixed_sec)
+++		is_dfs = ieee80211_is_dfs(ssid->frequency +
+++					  ssid->mesh_dfs_fixed_sec * 20,
+++					  wpa_s->hw.modes, wpa_s->hw.num_modes);
+++
++ 	/* Check if secondary 80 MHz of 160 MHz has DFS channels */
++ 	if (!is_dfs && freq->bandwidth == 160)
++ 		is_dfs = ieee80211_is_dfs(ssid->frequency + 80,
++@@ -538,6 +577,57 @@ static int wpa_supplicant_mesh_init(struct wpa_supplicant *wpa_s,
 + 			   frequency);
 + 		goto out_free;
 + 	}
 ++	if (ssid->mesh_dfs_fixed) {
 ++		struct wpa_freq_range_list *list = &conf->acs_ch_list;
-++		struct hostapd_channel_data *channel;
+++		const struct hostapd_channel_data *primary, *secondary = NULL;
+++		int sec = ssid->mesh_dfs_fixed_sec;
+++		int bandwidth = sec ? 40 : 20;
+++		int center = frequency + sec * 10;
+++		int sec_freq = frequency + sec * 20;
 ++
-++		channel = hw_get_channel_freq(conf->hw_mode, frequency, NULL,
+++		primary = hw_get_channel_freq(conf->hw_mode, frequency, NULL,
 ++					      wpa_s->hw.modes, wpa_s->hw.num_modes);
+++		if (sec && sec_freq >= 5000 && sec_freq < 5925)
+++			secondary = hw_get_channel_freq(conf->hw_mode, sec_freq,
+++						NULL, wpa_s->hw.modes,
+++						wpa_s->hw.num_modes);
+++
 ++		if (!ssid->fixed_freq || !wpa_s->mesh_params->handle_dfs ||
+++		    !(ifmsh->drv_flags & WPA_DRIVER_FLAGS_RADAR) ||
 ++		    (ifmsh->drv_flags & WPA_DRIVER_FLAGS_DFS_OFFLOAD) ||
-++		    !channel || (channel->flag & (HOSTAPD_CHAN_DISABLED |
-++						  HOSTAPD_CHAN_INDOOR_ONLY)) ||
-++		    frequency != ssid->frequency ||
+++		    !wpas_mesh_fixed_dfs_chan_allowed(primary) ||
+++		    !chan_pri_allowed(primary) ||
+++		    (sec && (!wpas_mesh_fixed_dfs_chan_allowed(secondary) ||
+++			     !chan_bw_allowed(primary, 40, sec > 0, 1))) ||
+++		    conf->hw_mode != HOSTAPD_MODE_IEEE80211A ||
 ++		    frequency < 5000 || frequency >= 5925 ||
-++		    !freq->ht_enabled || (freq->bandwidth && freq->bandwidth != 20) ||
-++		    freq->sec_channel_offset || freq->vht_enabled ||
-++		    freq->he_enabled || freq->eht_enabled) {
+++		    freq->freq != frequency || freq->channel != conf->channel ||
+++		    !freq->ht_enabled || freq->sec_channel_offset != sec ||
+++		    freq->vht_enabled || freq->he_enabled || freq->eht_enabled ||
+++		    freq->center_freq2 ||
+++		    (freq->bandwidth && freq->bandwidth != bandwidth) ||
+++		    freq->center_freq1 != (freq->bandwidth ? center : 0)) {
 ++			wpa_msg(wpa_s, MSG_ERROR,
-++				"mesh_dfs_fixed requires a permitted 5 GHz HT20 channel with host DFS");
+++				"mesh_dfs_fixed requires the configured outdoor 5 GHz HT chandef with host DFS");
 ++			wpa_supplicant_mesh_deinit(wpa_s, true);
 ++			return -EINVAL;
 ++		}
 ++
-++		/* Pure HT leaves bandwidth unset until the driver join. */
-++		freq->bandwidth = 20;
-++		freq->center_freq1 = frequency;
+++		/* Pure HT setup supplies only the primary and secondary offset. */
+++		if (!freq->bandwidth) {
+++			freq->bandwidth = bandwidth;
+++			freq->center_freq1 = center;
+++		}
 ++
 ++		/* Filter only the candidate list; leave CAC, radar and NOP to
 ++		 * the normal hostap/mac80211 DFS paths. */
@@ -154,3 +243,15 @@ index 0000000..45855b1
 + 	if (conf->noscan)
 + 		ssid->noscan = 1;
 + 
++@@ -594,6 +684,11 @@ static int wpa_supplicant_mesh_init(struct wpa_supplicant *wpa_s,
++ 	 * course no problem, therefore disable it only in mesh mode. */
++ 	conf->no_pri_sec_switch = 1;
++ 	wpa_supplicant_conf_ap_ht(wpa_s, ssid, conf);
+++	if (ssid->mesh_dfs_fixed && !wpas_mesh_fixed_dfs_conf_matches(ssid, conf)) {
+++		wpa_msg(wpa_s, MSG_ERROR, "mesh_dfs_fixed: HT chandef unsupported");
+++		wpa_supplicant_mesh_deinit(wpa_s, true);
+++		return -EINVAL;
+++	}
++ 
++ 	if (wpa_drv_init_mesh(wpa_s)) {
++ 		wpa_msg(wpa_s, MSG_ERROR, "Failed to init mesh in driver");

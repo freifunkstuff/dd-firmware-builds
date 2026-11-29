@@ -1,4 +1,4 @@
-name: Build experimental DD device firmware
+name: Build DD device firmware
 
 on:
   workflow_dispatch:
@@ -137,18 +137,28 @@ jobs:
           set -euo pipefail
           python3 scripts/verify_images.py --source source --device "$DEVICE" --out dist/"$DEVICE"
           (cd dist/"$DEVICE" && sha256sum -c SHA256SUMS)
-          label=$(python3 - "$DEVICE" <<'PY'
-          import json,sys
+          python3 - "$DEVICE" <<'PY'
+          import json,os,re,sys
           from pathlib import Path
-          print(json.loads((Path('dist')/sys.argv[1]/'build-summary.json').read_text())['label'])
+          device=sys.argv[1]
+          report=Path('dist')/device/'build-summary.json'
+          data=json.loads(report.read_text())
+          ref=os.environ['GITHUB_REF']
+          rc=re.fullmatch(r'refs/tags/ffdd-'+re.escape(data['official_dd_release'])+r'-cpe510-(rc[1-9][0-9]*)', ref)
+          name='UNTESTED-'+data['label']
+          if rc and device in ('cpe510-v1','cpe510-v2','cpe510-v3'):
+              data['status']='RELEASE-CANDIDATE'
+              data['candidate']=rc.group(1)
+              name=data['label']+'-'+rc.group(1)
+              report.write_text(json.dumps(data,indent=2)+'\n')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as outputs:
+              print(f'artifact={name}', file=outputs)
           PY
-          )
-          echo "label=$label" >> "$GITHUB_OUTPUT"
 
-      - name: Upload UNTESTED lab images, not a GitHub Release
+      - name: Upload verified firmware artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: UNTESTED-${{ steps.verify.outputs.label }}
+          name: ${{ steps.verify.outputs.artifact }}
           path: dist/${{ matrix.device }}/
           if-no-files-found: error
           retention-days: 14

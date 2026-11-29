@@ -84,6 +84,18 @@ def prepare_mesh_packages(checkout: Path) -> None:
     subprocess.run(['bash', '-n', str(builder)], check=True)
 
 
+def cpe_wifi_width_hook(outdoor_mesh: bool) -> str:
+    preserve_mesh_width = '''    if [ "$(uci -q get wireless.radio5g.ffdd_mesh_dfs_fixed)" = 1 ]; then
+        case "$(uci -q get wireless.radio5g.htmode)" in
+            HT40+|HT40-) exit 0 ;;
+        esac
+    fi
+''' if outdoor_mesh else ''
+    return ('if uci -q get wireless.radio5g >/dev/null; then\n'
+            + preserve_mesh_width
+            + '    uci set wireless.radio5g.htmode=HT20\nfi\n')
+
+
 def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
     device_paths(device, root)
     check_git(checkout, lock)
@@ -139,8 +151,8 @@ def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
     # resolves dependencies of the packages that remain selected.
     outdoor_mesh = device.get('experimental_outdoor_mesh') is True
     if outdoor_mesh:
-        if device['id'] != 'cpe510-v3' or not device.get('switchable_art_calibration'):
-            raise ValueError('outdoor mesh experiment requires the CPE510 v3 ART profile')
+        if device['id'] not in ('cpe510-v1', 'cpe510-v2', 'cpe510-v3'):
+            raise ValueError('CPE510 outdoor mesh overlay requires a CPE510 device profile')
         for old, new in (
             ('CONFIG_PACKAGE_wpad-basic-mbedtls=y', '# CONFIG_PACKAGE_wpad-basic-mbedtls is not set'),
             ('# CONFIG_PACKAGE_wpad-mesh-mbedtls is not set', 'CONFIG_PACKAGE_wpad-mesh-mbedtls=y'),
@@ -187,7 +199,13 @@ def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
         mesh_peering = backend.with_name('905-wpad-mesh-on-channel-action.patch')
         if not mesh_peering.is_file():
             raise ValueError('missing on-channel mesh peering fix')
-        extra_patches.extend([backend, package_defaults, mesh_peering])
+        shared_ap = backend.with_name('906-wifi-shared-mesh-ap.patch')
+        if not shared_ap.is_file():
+            raise ValueError('missing shared-radio mesh and AP integration')
+        non_dfs = backend.with_name('907-wifi-fixed-outdoor-nondfs.patch')
+        if not non_dfs.is_file():
+            raise ValueError('missing fixed outdoor non-DFS support')
+        extra_patches.extend([backend, package_defaults, mesh_peering, shared_ap, non_dfs])
     if not base_patches or (device.get('patches') and not extra_patches):
         raise ValueError('missing DD base or requested device patches')
     names = [p.name for p in base_patches + extra_patches]
@@ -210,10 +228,7 @@ def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
             raise ValueError('device overlay already has a post-setup-wifi hook')
         hook.parent.mkdir(parents=True, exist_ok=True)
         base_hook = files_path / (cfg['selector-files'] + '.common') / 'etc' / 'ddmesh' / hook.name
-        hook.write_text(base_hook.read_text().rstrip() + '\n\n'
-                        'if uci -q get wireless.radio5g >/dev/null; then\n'
-                        '    uci set wireless.radio5g.htmode=HT20\n'
-                        'fi\n')
+        hook.write_text(base_hook.read_text().rstrip() + '\n\n' + cpe_wifi_width_hook(outdoor_mesh))
         hook.chmod(0o755)
     if device.get('switchable_art_calibration') is True:
         if device['id'] not in ('cpe510-v1', 'cpe510-v2', 'cpe510-v3'):
