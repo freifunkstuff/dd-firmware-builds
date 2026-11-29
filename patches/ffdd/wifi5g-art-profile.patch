@@ -1,92 +1,38 @@
 --- a/www/admin/wifi-5g.cgi
 +++ b/www/admin/wifi-5g.cgi
-@@ -9,12 +9,45 @@
- # for bugfix only Gl.iNet E750
- . /lib/functions.sh
- boardname=$(board_name) # function in function.sh
-+
-+art_capabilities=/rom/etc/ddmesh/device-capabilities
-+art_default=''
-+case "$boardname" in
-+	tplink,cpe510-v1|tplink,cpe510-v2|tplink,cpe510-v3)
-+		if grep -qx 'wifi5g_art_profile=1' "$art_capabilities" 2>/dev/null; then
-+			art_default=$(sed -n 's/^wifi5g_art_default=//p' "$art_capabilities")
-+		fi
-+		;;
-+esac
-+case "$art_default" in
-+	standard|high-power) ;;
-+	*) art_default='' ;;
-+esac
- 
- 
- cat<<EOF
- <h2>$TITLE</h2>
- <br>
- EOF
-+
-+if [ -n "${form_art_save+x}" ]; then
-+	art_requested=''
-+	if [ "$REQUEST_METHOD" = POST ] && [ -n "$art_default" ]; then
-+		case "$QUERY_STRING" in
-+			form_art_save=1) art_requested=standard ;;
-+			'form_art_high_power=1&form_art_save=1') art_requested=high-power ;;
-+		esac
-+	fi
-+	if [ -z "$art_requested" ]; then
-+		notebox "Ung&uuml;ltige oder nicht unterst&uuml;tzte Kalibrierungsauswahl."
-+	elif uci set ddmesh.network.wifi5g_art_profile="$art_requested" && uci commit ddmesh; then
-+		notebox "Kalibrierung gespeichert. Sie wird beim n&auml;chsten <a href=\"reset.cgi\">Neustart</a> angewendet."
-+	else
-+		notebox "Kalibrierung konnte nicht gespeichert werden."
-+	fi
-+	. /usr/lib/www/page-post.sh ${0%/*}
-+	exit 0
-+fi
- 
- if [ -z "$QUERY_STRING" ]; then
- 
-@@ -245,7 +278,42 @@
+@@ -245,7 +245,34 @@
  </fieldset>
  </form>
  <br>
 -
 +EOM
 +
-+if [ -n "$art_default" ]; then
-+	art_requested=$(uci -q get ddmesh.network.wifi5g_art_profile)
-+	case "$art_requested" in
-+		standard|high-power) ;;
-+		*) art_requested=$art_default ;;
-+	esac
-+	art_checked=''
-+	[ "$art_requested" = high-power ] && art_checked=checked
-+	art_active=''
-+	for art_status in /sys/bus/platform/devices/*18100000.wmac/wifi5g_art_profile; do
-+		[ -r "$art_status" ] || continue
-+		IFS= read -r art_active < "$art_status"
-+		break
-+	done
-+	case "$art_active" in
-+		standard) art_label='Standard' ;;
-+		high-power) art_label='Alternative (High Power)' ;;
-+		*) art_label='nicht verf&uuml;gbar' ;;
-+	esac
-+	cat << EOM
-+<form action="wifi-5g.cgi" method="POST" class="form">
++case "$boardname" in
++	tplink,cpe510-v1|tplink,cpe510-v2|tplink,cpe510-v3)
++		if grep -Fqx 'wifi5g_art_profile=1' /rom/etc/ddmesh/device-capabilities 2>/dev/null; then
++			art_active=''
++			for art_status in /sys/bus/platform/devices/*18100000.wmac/wifi5g_art_profile; do
++				[ -r "$art_status" ] || continue
++				IFS= read -r art_active < "$art_status"
++				break
++			done
++			case "$art_active" in
++				standard) art_label='Standard' ;;
++				high-power) art_label='Alternative (High Power)' ;;
++				*) art_label='nicht verf&uuml;gbar' ;;
++			esac
++			cat <<EOM
 +<fieldset class="bubble">
-+<legend>Erweitert: Werkskalibrierung (Alpha)</legend>
-+Aktiv: <strong>$art_label</strong><br>
-+<label><input type="checkbox" name="form_art_high_power" value="1" $art_checked> Alternative Werkskalibrierung (High Power)</label><br>
-+&Auml;nderung erst nach Neustart. Die alternative Tabelle kann die HF-Ausgabe ver&auml;ndern und birgt ein Hardware-Risiko.<br>
-+<button type="submit" name="form_art_save" value="1">Kalibrierung speichern</button>
++<legend>Werkskalibrierung</legend>
++Aktiv: <strong>$art_label</strong>
 +</fieldset>
-+</form>
 +<br>
 +EOM
-+fi
++		fi
++		;;
++esac
 +
-+cat << EOM
++cat <<EOM
  <fieldset class="bubble">
  <legend>Kanal-Info</legend>
  <table>

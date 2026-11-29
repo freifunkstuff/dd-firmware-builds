@@ -150,9 +150,9 @@
  
  . /usr/lib/www/page-pre.sh ${0%/*}
  
-@@ -24,6 +25,60 @@
- 	*) art_default='' ;;
- esac
+@@ -10,6 +11,60 @@
+ . /lib/functions.sh
+ boardname=$(board_name) # function in function.sh
  
 +outdoor_mesh_capable=0
 +if [ "$boardname" != "glinet,gl-e750" ] && [ -r /usr/lib/ddmesh/ddmesh-outdoor-mesh.sh ]; then
@@ -211,15 +211,7 @@
  
  cat<<EOF
  <h2>$TITLE</h2>
-@@ -49,6 +104,7 @@
- 	exit 0
- fi
- 
-+
- if [ -z "$QUERY_STRING" ]; then
- 
- if [ "$(uci -q get ddmesh.network.wifi3_5g_network)" = "wan" ]; then
-@@ -122,7 +178,25 @@
+@@ -89,7 +144,25 @@
  		obj = document.getElementById('div_wifi5g_mode_normal').style.display = 'none';
  		obj = document.getElementById('div_wifi5g_mode_client').style.display = 'block';
  	}
@@ -245,7 +237,7 @@
  }
  </script>
  
-@@ -204,12 +278,12 @@
+@@ -171,12 +244,12 @@
  <tr><td colspan="2"><hr size=1></td></tr>
  <tr>
  <th>Router steht im Haus (Indoor):</th>
@@ -260,7 +252,7 @@
  Indoor: fester Kanal; AccessPoint $([ "$wifi_status_radio5g_mode_mesh" -gt 0 ] && echo "und Mesh 802.11s")
  </td>
  </tr>
-@@ -222,7 +296,46 @@
+@@ -189,7 +262,46 @@
  <td><input name="form_wifi_channel" size="32" type="text" value="$(uci -q get ddmesh.network.wifi_channel_5g)" disabled></td>
  </tr>
  
@@ -308,7 +300,7 @@
  <th>Outdoor-Kanalbereich:</th>
  <td>
  <input name="form_wifi_channels_lower" size="15" type="number" min="$(uci -q get ddmesh.network.wifi_ch_5g_outdoor_min)" max="$(uci -q get ddmesh.network.wifi_ch_5g_outdoor_max)" step="4" value="$wifi_5g_channels_min">
-@@ -271,7 +384,7 @@
+@@ -238,7 +350,7 @@
  <table>
  <tr><td colspan="2">&nbsp;</td></tr>
  <tr>
@@ -317,7 +309,7 @@
  </tr>
  </table>
  
-@@ -372,17 +485,33 @@
+@@ -331,17 +443,33 @@
  
  else #query string
  
@@ -357,7 +349,7 @@
  		fi
  
  		uci set ddmesh.network.wifi3_5g_enabled="$form_wifi3_enabled"
-@@ -403,8 +532,6 @@
+@@ -362,8 +490,6 @@
  		uci commit
  		notebox "Die ge&auml;nderten Einstellungen wurden &uuml;bernommen. Die Einstellungen sind erst beim n&auml;chsten <A HREF="reset.cgi">Neustart</A> aktiv."
  

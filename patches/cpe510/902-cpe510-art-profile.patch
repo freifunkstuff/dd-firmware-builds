@@ -5,19 +5,19 @@ preinit hook can pass an alternate request to ath9k before normal autoload.
 Both cells are in the existing read-only ART partition. Do not change DFS,
 regulatory rules or LNA setup. The alternate is experimental; OpenWrt
 reverted use of the secondary slot by default due to RF hardware damage
-reports. Reject alternates that would change regulatory inputs.
+reports. Select either complete factory cell without comparing the profiles.
 
 diff --git a/package/base-files/files/lib/preinit/81_cpe510_art_profile b/package/base-files/files/lib/preinit/81_cpe510_art_profile
 new file mode 100644
 index 0000000..c7015a2
 --- /dev/null
 +++ b/package/base-files/files/lib/preinit/81_cpe510_art_profile
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,32 @@
 +# Read the restored UCI config after 80_mount_root. ath9k's ordinary
 +# modules.d autoload remains the default path and does not run in early init.
 +cpe510_load_art_profile() {
 +	local marker=/rom/etc/ddmesh/device-capabilities
-+	local profile dir
++	local dir
 +
 +	case "$(board_name)" in
 +		tplink,cpe510-v1|tplink,cpe510-v2|tplink,cpe510-v3) ;;
@@ -25,17 +25,8 @@ index 0000000..c7015a2
 +	esac
 +	grep -Fqx 'wifi5g_art_profile=1' "$marker" || return 0
 +
-+	# Keep UCI's final LF (and preserve any other LFs in a malformed value).
-+	profile="$(uci -q get ddmesh.network.wifi5g_art_profile && printf '.')"
-+	case "$profile" in
-+		'high-power
-+.') ;;
-+		''|'standard
-+.'|'
-+.') return 0 ;;
-+		*) echo 'Invalid CPE510 ART profile; using build default standard' >&2
-+		   return 0 ;;
-+	esac
++	# Only the explicit CLI flag switches the slot. Ignore the old UI key.
++	[ "$(uci -q get ddmesh.network.wifi5g_art_alternate)" = 1 ] || return 0
 +
 +	# kmodloader accepts module parameters in a private modules.d directory
 +	# (not on the modprobe command line) and resolves ath9k dependencies.
@@ -59,7 +50,7 @@ new file mode 100644
 index 0000000..72a5d5a
 --- /dev/null
 +++ b/package/kernel/mac80211/patches/ath9k/999-cpe510-art-profile.patch
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,156 @@
 +Subject: ath9k: select validated CPE510 ART data before WMAC initialization
 +
 +diff --git a/drivers/net/wireless/ath/ath9k/ahb.c b/drivers/net/wireless/ath/ath9k/ahb.c
@@ -121,7 +112,7 @@ index 0000000..72a5d5a
 +index a172284..6078234 100644
 +--- a/drivers/net/wireless/ath/ath9k/init.c
 ++++ b/drivers/net/wireless/ath/ath9k/init.c
-+@@ -568,6 +568,110 @@ static void ath9k_eeprom_release(struct ath_softc *sc)
++@@ -568,6 +568,84 @@ static void ath9k_eeprom_release(struct ath_softc *sc)
 + 	release_firmware(sc->sc_ah->eeprom_blob);
 + }
 + 
@@ -153,26 +144,6 @@ index 0000000..72a5d5a
 ++	return eep->eepromVersion && eep->eepromVersion != 0xff &&
 ++	       (mask & 0x70) && (mask & 0x07) && !(mask & 0x88) &&
 ++	       (eep->baseEepHeader.opCapFlags.opFlags & AR5416_OPFLAGS_11A);
-++}
-++
-++static bool ath9k_cpe510_same_limits(const struct ar9300_eeprom *base,
-++				    const struct ar9300_eeprom *alt)
-++{
-++	/* Calibration can change; regulatory inputs and chain masks cannot. */
-++	return base->eepromVersion == alt->eepromVersion &&
-++	       base->baseEepHeader.txrxMask == alt->baseEepHeader.txrxMask &&
-++	       base->baseEepHeader.opCapFlags.opFlags ==
-++					alt->baseEepHeader.opCapFlags.opFlags &&
-++	       !memcmp(base->baseEepHeader.regDmn, alt->baseEepHeader.regDmn,
-++		       sizeof(base->baseEepHeader.regDmn)) &&
-++	       base->modalHeader5G.antennaGain == alt->modalHeader5G.antennaGain &&
-++	       base->modalHeader2G.antennaGain == alt->modalHeader2G.antennaGain &&
-++	       !memcmp(base->ctlIndex_5G, alt->ctlIndex_5G, sizeof(base->ctlIndex_5G)) &&
-++	       !memcmp(base->ctl_freqbin_5G, alt->ctl_freqbin_5G, sizeof(base->ctl_freqbin_5G)) &&
-++	       !memcmp(base->ctlPowerData_5G, alt->ctlPowerData_5G, sizeof(base->ctlPowerData_5G)) &&
-++	       !memcmp(base->ctlIndex_2G, alt->ctlIndex_2G, sizeof(base->ctlIndex_2G)) &&
-++	       !memcmp(base->ctl_freqbin_2G, alt->ctl_freqbin_2G, sizeof(base->ctl_freqbin_2G)) &&
-++	       !memcmp(base->ctlPowerData_2G, alt->ctlPowerData_2G, sizeof(base->ctlPowerData_2G));
 ++}
 ++
 ++static void *ath9k_cpe510_select_art(struct ath_softc *sc, void *base, size_t len)
@@ -213,12 +184,6 @@ index 0000000..72a5d5a
 ++		kfree(alt);
 ++		return base;
 ++	}
-++	if (!ath9k_cpe510_same_limits(base, alt)) {
-++		dev_warn(dev, "Alternate ART regulatory inputs or chain masks differ; using build default standard\n");
-++		kfree(alt);
-++		return base;
-++	}
-++
 ++	sc->dd_art_profile = "high-power";
 ++	kfree(base);
 ++	return alt;
@@ -232,7 +197,7 @@ index 0000000..72a5d5a
 + static int ath9k_nvmem_request_eeprom(struct ath_softc *sc)
 + {
 + 	struct ath_hw *ah = sc->sc_ah;
-+@@ -606,6 +710,9 @@ static int ath9k_nvmem_request_eeprom(struct ath_softc *sc)
++@@ -606,6 +684,9 @@ static int ath9k_nvmem_request_eeprom(struct ath_softc *sc)
 + 		return -EINVAL;
 + 	}
 + 
