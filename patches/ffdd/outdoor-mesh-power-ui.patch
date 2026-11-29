@@ -1,0 +1,24 @@
+--- a/www/admin/wifi-5g.cgi
++++ b/www/admin/wifi-5g.cgi
+@@ -334,6 +334,11 @@
+ </tr>
+ EOM
+ fi
++power_iface=wifi5ap
++[ "$(uci -q get wireless.radio5g.ffdd_mesh_dfs_fixed)" = 1 ] && power_iface=mesh5g-80211s
++power_configured=$(uci -q get ddmesh.network.wifi_txpower_5g)
++case "$power_configured" in ''|*[!0-9]*) power_configured=;; esac
++power_actual=$(iwinfo "$power_iface" info 2>/dev/null | awk '/Tx-Power:/ && $2 ~ /^[0-9]+([.][0-9]+)?$/ && $3 == "dBm" {print $2 " dBm"; exit}')
+ cat <<EOM
+ <tr id="row_outdoor_range">
+ <th>Outdoor-Kanalbereich:</th>
+@@ -347,7 +352,8 @@
+ <tr><th>TX-Power:</th>
+ <td><select name="form_wifi_txpower" size="1">
+ $(echo "dummy" | awk -v cfg="$(uci -q get ddmesh.network.wifi_txpower_5g)" '{ for(v=1;v<=23;v++){ if(v==cfg){sel="selected";mark="* "}else{sel="";mark=""}; printf("<option %s value=\"%d\">%s%d dBm (%d mW)</option>\n",sel,v,mark,v,10^(v/10));}}')
+-</select> <b>Aktuell:</b> $(iwinfo wifi5ap info | awk '/Tx-Power:/{print $2,$3}')
++</select> <b>Eingestellt:</b> $(if [ -n "$power_configured" ]; then printf '%s dBm' "$power_configured"; else printf '%s' 'nicht gesetzt'; fi)
++<b>Aktuell ($power_iface):</b> ${power_actual:-nicht verf&uuml;gbar}
+ </td>
+ </tr>
+ <tr><td></td><td><font color="red">Falsche oder zu hohe Werte k&ouml;nnen den Router zerst&ouml;ren!</font></td></tr>

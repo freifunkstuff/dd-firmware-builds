@@ -1,0 +1,34 @@
+Subject: wifi: keep on-channel mesh action frames on-channel
+
+diff --git a/package/network/services/hostapd/patches/905-mesh-on-channel-action.patch b/package/network/services/hostapd/patches/905-mesh-on-channel-action.patch
+new file mode 100644
+--- /dev/null
++++ b/package/network/services/hostapd/patches/905-mesh-on-channel-action.patch
+@@ -0,0 +1,27 @@
++Subject: nl80211: send mesh actions on the active channel without ROC permission
++
++A mesh action addressed to the joined channel is not an off-channel
++operation. On DFS, asking for off-channel permission on an active mesh
++can cause cfg80211 to reject the frame, even if CAC has already passed.
++Do not request this permission for the active channel. Genuine
++cross-channel actions and all regulatory checks stay unchanged.
++
++--- a/src/drivers/driver_nl80211.c
+++++ b/src/drivers/driver_nl80211.c
++@@ -9418,12 +9418,16 @@ static int wpa_driver_nl80211_send_action(struct i802_bss *bss,
++ 		struct hostapd_hw_modes *modes;
++ 		u16 num_modes, flags;
++ 		u8 dfs_domain;
++ 		int i;
++ 
+++		/* A frame on the joined mesh channel does not require ROC. */
+++		if (freq && (int) freq == bss->flink->freq)
+++			offchanok = 0;
+++
++ 		modes = nl80211_get_hw_feature_data(bss, &num_modes,
++ 						    &flags, &dfs_domain);
++ 		if (dfs_domain != HOSTAPD_DFS_REGION_ETSI &&
++ 		    ieee80211_is_dfs(bss->flink->freq, modes, num_modes))
++ 			offchanok = 0;
++ 		if (modes) {
++ 			for (i = 0; i < num_modes; i++) {

@@ -184,7 +184,10 @@ def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
         package_defaults = backend.with_name('904-wpad-mesh-target-default.patch')
         if not package_defaults.is_file():
             raise ValueError('missing mesh wpad default-package override')
-        extra_patches.extend([backend, package_defaults])
+        mesh_peering = backend.with_name('905-wpad-mesh-on-channel-action.patch')
+        if not mesh_peering.is_file():
+            raise ValueError('missing on-channel mesh peering fix')
+        extra_patches.extend([backend, package_defaults, mesh_peering])
     if not base_patches or (device.get('patches') and not extra_patches):
         raise ValueError('missing DD base or requested device patches')
     names = [p.name for p in base_patches + extra_patches]
@@ -236,8 +239,10 @@ def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
             if not target_file.exists():
                 target_file.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(shared / name, target_file)
-        subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i',
-                        str(overlay)], cwd=specific, check=True, stdout=sys.stderr)
+        power_ui = overlay.with_name('outdoor-mesh-power-ui.patch')
+        for addition in (overlay, power_ui):
+            subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i',
+                            str(addition)], cwd=specific, check=True, stdout=sys.stderr)
         with (specific / 'etc/ddmesh/device-capabilities').open('a') as marker_file:
             marker_file.write('wifi5g_outdoor_mesh=1\n')
         for name in ('www/admin/wifi-5g.cgi', 'usr/lib/ddmesh/ddmesh-setup-wifi.sh',
