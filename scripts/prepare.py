@@ -255,9 +255,15 @@ def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
                 target_file.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(shared / name, target_file)
         power_ui = overlay.with_name('outdoor-mesh-power-ui.patch')
-        for addition in (overlay, power_ui):
+        for addition in (overlay, power_ui, overlay.with_name('dfs-history.patch'),
+                         overlay.with_name('dfs-history-view.patch')):
             subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i',
                             str(addition)], cwd=specific, check=True, stdout=sys.stderr)
+        init = specific / 'etc/init.d/ffdd-dfs-history'
+        init.chmod(0o755)
+        autostart = specific / 'etc/rc.d/S95ffdd-dfs-history'
+        autostart.parent.mkdir(parents=True, exist_ok=True)
+        autostart.symlink_to('../init.d/ffdd-dfs-history')
         with (specific / 'etc/ddmesh/device-capabilities').open('a') as marker_file:
             marker_file.write('wifi5g_outdoor_mesh=1\n')
         for name in ('www/admin/wifi-5g.cgi', 'usr/lib/ddmesh/ddmesh-setup-wifi.sh',

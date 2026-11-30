@@ -1,0 +1,32 @@
+--- /dev/null
++++ b/usr/lib/ddmesh/ffdd-dfs-history-view.sh
+@@ -0,0 +1,29 @@
++#!/bin/sh
++base=${1:-/var/run/ffdd-dfs-history}
++printf '%s\n' '<details><summary>DFS-Historie (lokal)</summary>' '<p>Bis zu 30 Tage und 256 Eintr&auml;ge. Nach einem Neustart leer. Radar bedeutet: vom Treiber erkannt.</p>'
++if [ -r "$base.since" ]; then
++ IFS= read -r since < "$base.since"
++ case "$since" in ''|*[!0-9]*) ;; *) stamp=$(date -d "@$since" '+%Y-%m-%d %H:%M:%S %Z' 2>/dev/null) && printf '<p>Erfasst seit: %s</p>\n' "$stamp";; esac
++fi
++if [ ! -s "$base.tsv" ]; then
++ printf '%s\n' '<p>Keine Ereignisse seit Beginn der Erfassung.</p></details>'
++ exit 0
++fi
++printf '%s\n' '<table><tr><th>Zeit</th><th>Ereignis</th><th>Interface</th><th>MHz</th><th>Details</th></tr>'
++awk -F '\t' '
++function esc(s, i,c,o) {
++ for (i=1;i<=length(s);i++) {
++  c=substr(s,i,1)
++  o=o (c=="&" ? "&amp;" : c=="<" ? "&lt;" : c==">" ? "&gt;" : c=="\"" ? "&quot;" : c)
++ }
++ return o
++}
++BEGIN {
++ label["radar"]="Radar erkannt"; label["cac_start"]="CAC gestartet"; label["cac_complete"]="CAC beendet"
++ label["nop_finished"]="Sperrzeit beendet"; label["new_channel"]="Kanalwechsel"
++ label["mesh_connected"]="Mesh verbunden"; label["mesh_disconnected"]="Mesh getrennt"; label["wifi_restart"]="WLAN-Neustart"
++}
++NF==5 && $1 ~ /^[0-9]+$/ { row[++n]=sprintf("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>",esc(strftime("%Y-%m-%d %H:%M:%S",$1)),esc($2 in label ? label[$2] : $2),esc($3),esc($4),esc($5)) }
++END { for(i=n;i>0;i--) print row[i] }
++' "$base.tsv"
++printf '%s\n' '</table></details>'

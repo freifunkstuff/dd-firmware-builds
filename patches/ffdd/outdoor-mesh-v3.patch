@@ -653,7 +653,7 @@
  <tr><th>Aktiviere privates WiFi:</th>
  <td><INPUT onchange="enable_private_wifi();" id="id_wifi3_enabled" NAME="form_wifi3_enabled" TYPE="CHECKBOX" VALUE="1"$(if [ "$(uci -q get ddmesh.network.wifi3_5g_enabled)" = "1" ];then echo ' checked="checked"';fi)>Erlaubt es, ein zusätzliches privates WiFi zu aktivieren.</td></tr>
  <tr><th>SSID:</th>
-@@ -257,10 +519,11 @@
+@@ -257,10 +519,14 @@
  <input name="form_wifi3_network" type="radio" value="lan" $checked_lan>LAN
  <input name="form_wifi3_network" type="radio" value="wan" $checked_wan>WAN
  </td></tr>
@@ -661,12 +661,15 @@
 +</fieldset>
  EOM
  fi
++if [ -r /usr/lib/ddmesh/ffdd-dfs-history-view.sh ]; then
++	/bin/sh /usr/lib/ddmesh/ffdd-dfs-history-view.sh
++fi
  cat <<EOM
 -</table>
  </div>
  
  EOM
-@@ -294,7 +557,7 @@
+@@ -294,7 +560,7 @@
  <table>
  <tr><td colspan="2">&nbsp;</td></tr>
  <tr>
@@ -675,7 +678,7 @@
  </tr>
  </table>
  
-@@ -364,38 +627,75 @@
+@@ -364,38 +630,75 @@
  		notebox "Es wurden keine Einstellungen ge&auml;ndert."
  	elif ! validate_art_profile_post; then
  		notebox "Ung&uuml;ltiges oder nicht unterst&uuml;tztes ART-Profil. Es wurden keine Einstellungen ge&auml;ndert."
