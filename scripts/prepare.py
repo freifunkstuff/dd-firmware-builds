@@ -255,7 +255,8 @@ def prepare(root: Path, checkout: Path, lock: dict, device: dict) -> str:
                 target_file.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(shared / name, target_file)
         power_ui = overlay.with_name('outdoor-mesh-power-ui.patch')
-        for addition in (overlay, power_ui, overlay.with_name('dfs-history.patch'),
+        for addition in (overlay, power_ui, overlay.with_name('wifi5g-ack-distance.patch'),
+                          overlay.with_name('dfs-history.patch'),
                          overlay.with_name('dfs-history-view.patch')):
             subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i',
                             str(addition)], cwd=specific, check=True, stdout=sys.stderr)

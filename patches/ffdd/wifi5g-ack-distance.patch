@@ -1,0 +1,90 @@
+--- a/usr/lib/ddmesh/ddmesh-setup-wifi.sh
++++ b/usr/lib/ddmesh/ddmesh-setup-wifi.sh
+@@ -12,6 +12,10 @@
+ 
+ setup_wireless()
+ {
++ # Preserve the native 5 GHz ACK distance before rebuilding wireless.
++ local ack_distance_5g
++ ack_distance_5g="$(uci -q get wireless.radio5g.distance)"
++
+  # clean wireless config (we create it from scratch)
+  rm -f /etc/config/wireless
+  touch /etc/config/wireless
+@@ -78,6 +82,7 @@
+   uci -q add wireless wifi-device
+   uci -q rename wireless.@wifi-device[-1]='radio5g'
+   uci set wireless.radio5g.type="mac80211"
++  [ -z "$ack_distance_5g" ] || uci set wireless.radio5g.distance="$ack_distance_5g"
+   uci set wireless.radio5g.phy="${wifi_status_radio5g_phy}"
+ 	uci set wireless.radio5g.band="5g"
+ 	uci set wireless.radio5g.country="$(uci -q get ddmesh.network.wifi_country)"
+--- a/www/admin/wifi-5g.cgi
++++ b/www/admin/wifi-5g.cgi
+@@ -17,6 +17,30 @@
+ 		grep -Fqx 'wifi5g_art_profile=1' /rom/etc/ddmesh/device-capabilities 2>/dev/null && art_capable=1
+ 		;;
+ esac
++
++# nl80211 represents coverage class in 450 m increments, up to 255.
++ack_distance_max=114750
++
++validate_ack_distance_post()
++{
++	# Inspect the raw form value, not the sanitized shell variables.
++	ack_distance_setting=$(printf '%s' "$QUERY_STRING" | awk -v max="$ack_distance_max" '
++		BEGIN { RS="&" }
++		{
++			name=$0; sub(/=.*/, "", name)
++			if (name == "form_wifi_ack_distance") {
++				++count
++				if (!index($0, "=")) invalid=1
++				value=substr($0,length(name)+2)
++			}
++		}
++		END {
++			if (!count) exit
++			if (count != 1 || invalid) exit 1
++			if (value != "" && (value !~ /^[0-9]+$/ || value+0 > max)) exit 1
++			printf "%d\n", value+0
++		}')
++}
+ 
+ validate_art_profile_post()
+ {
+@@ -460,6 +484,8 @@
+ </tr>
+ EOM
+ fi
++ack_distance=$(uci -q get wireless.radio5g.distance)
++case "$ack_distance" in ''|*[!0-9]*) ack_distance=0;; esac
+ power_iface=wifi5ap
+ [ "$(uci -q get wireless.radio5g.ffdd_mesh_dfs_fixed)" = 1 ] && power_iface=mesh5g-80211s
+ power_configured=$(uci -q get ddmesh.network.wifi_txpower_5g)
+@@ -483,6 +509,9 @@
+ </td>
+ </tr>
+ <tr><td></td><td><font color="red">Falsche oder zu hohe Werte k&ouml;nnen den Router zerst&ouml;ren!</font></td></tr>
++<tr><th><label for="id_wifi_ack_distance">ACK-Distanz:</label></th>
++<td><input id="id_wifi_ack_distance" name="form_wifi_ack_distance" type="number" min="0" max="$ack_distance_max" step="1" value="$ack_distance"> m (0 oder leer: Standard)</td>
++</tr>
+ 
+ </table>
+ EOM
+@@ -634,6 +663,8 @@
+ 
+ 	if [ "$WIFI5G_REQUEST_METHOD" != POST ] || [ -z "$form_wifi_submit" ]; then
+ 		notebox "Es wurden keine Einstellungen ge&auml;ndert."
++	elif ! validate_ack_distance_post; then
++		notebox "Ung&uuml;ltige ACK-Distanz. Erlaubt sind ganze Meter von 0 bis $ack_distance_max. Es wurden keine Einstellungen ge&auml;ndert."
+ 	elif ! validate_art_profile_post; then
+ 		notebox "Ung&uuml;ltiges oder nicht unterst&uuml;tztes ART-Profil. Es wurden keine Einstellungen ge&auml;ndert."
+ 	elif ! validate_wifi5g_location_post; then
+@@ -700,6 +731,7 @@
+ 			uci set credentials.wificlient_5g.macaddr="$(uhttpd -d "$form_wificlient_5g_macaddr")"
+ 
+ 			[ -z "$art_profile_setting" ] || uci set ddmesh.network.wifi5g_art_profile="$art_profile_setting"
++			[ -z "$ack_distance_setting" ] || uci set wireless.radio5g.distance="$ack_distance_setting"
+ 			uci set ddmesh.boot.boot_step=2
+ 			uci commit
+ 			notebox "Die ge&auml;nderten Einstellungen wurden &uuml;bernommen. Die Einstellungen sind erst beim n&auml;chsten <A HREF="reset.cgi">Neustart</A> aktiv."
