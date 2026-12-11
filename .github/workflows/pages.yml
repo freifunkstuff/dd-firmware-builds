@@ -1,6 +1,9 @@
 name: Publish firmware download page
 
 on:
+  workflow_run:
+    workflows: [Build DD device firmware, Build experimental DD device firmware]
+    types: [completed]
   workflow_dispatch:
     inputs:
       publish:
@@ -19,6 +22,7 @@ concurrency:
 
 jobs:
   publish:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-24.04
     environment:
       name: github-pages
@@ -27,8 +31,39 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: List published and complete CPE510 releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.draft == false) | {tag_name, assets: [.assets[].name]}' > releases.jsonl
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          rows = []
+          for line in Path('releases.jsonl').read_text().splitlines():
+              release = json.loads(line)
+              tag = release['tag_name']
+              match = re.fullmatch(r'ffdd-([0-9]+\.[0-9]+\.[0-9]+)-cpe510-v([123])-r([1-9][0-9]*)', tag)
+              if not match:
+                  continue
+              version, device, revision = match.groups()
+              names = [f'{tag}-factory.bin', f'{tag}-sysupgrade.bin', 'SHA256SUMS']
+              if not set(names) <= set(release['assets']):
+                  continue
+              base = f"https://github.com/{os.environ['GH_REPO']}/releases/download/{tag}/"
+              links = ' · '.join(f'[{label}]({base}{name})' for label, name in zip(['Factory', 'Sysupgrade', 'SHA256SUMS'], names))
+              hardware = 'v3 / v3.20' if device == '3' else f'v{device}'
+              rows.append(((tuple(map(int,version.split('.'))), int(device), int(revision)), f'- CPE510 {hardware} – FFDD {version} r{revision}: {links}'))
+          if not rows:
+              raise SystemExit('No complete CPE510 releases found')
+          index = Path('docs/index.md')
+          with index.open('a') as f:
+              f.write('\n### TP-Link CPE510 (experimentell)\n\n')
+              f.write('\n'.join(row for _, row in sorted(rows, reverse=True)) + '\n')
+          PY
       - name: Refuse publishing broken firmware download links
-        if: ${{ inputs.publish }}
+        if: github.event_name == 'workflow_run' || inputs.publish
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -53,5 +88,5 @@ jobs:
         with:
           path: ./_site
       - id: deploy
-        if: ${{ inputs.publish }}
+        if: github.event_name == 'workflow_run' || inputs.publish
         uses: actions/deploy-pages@v4
