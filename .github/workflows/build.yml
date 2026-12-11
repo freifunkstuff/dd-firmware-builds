@@ -189,7 +189,7 @@ jobs:
         with:
           name: UNTESTED-${{ github.ref_name }}
           path: release-assets
-      - name: Publish verified files as prerelease
+      - name: Publish verified firmware release
         working-directory: release-assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -198,6 +198,6 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum -c SHA256SUMS
-          gh release create "$TAG" --verify-tag --prerelease --title "$TAG" \
-            --notes 'Experimenteller CPE510-Build; nur fuer die im Tag genannte Hardwareversion.' \
+          gh release create "$TAG" --verify-tag --latest=false --title "$TAG" \
+            --notes 'CPE510-Firmware; nur fuer die im Tag genannte Hardwareversion.' \
             "$TAG-factory.bin" "$TAG-sysupgrade.bin" SHA256SUMS
