@@ -1,6 +1,8 @@
 name: Build DD device firmware
 
 on:
+  push:
+    tags: ['ffdd-*-cpe510-v[123]-r*']
   workflow_dispatch:
     inputs:
       device:
@@ -26,6 +28,20 @@ jobs:
         env:
           DEVICE: ${{ inputs.device }}
         run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            DEVICE=$(python3 - "$GITHUB_REF_NAME" <<'PYTAG'
+          import json, re, sys
+          from pathlib import Path
+          tag = re.fullmatch(r'ffdd-([0-9]+\.[0-9]+\.[0-9]+)-(cpe510-v[123])-r([1-9][0-9]*)', sys.argv[1])
+          if not tag:
+              sys.exit('Invalid CPE510 release tag')
+          version, device, revision = tag.groups()
+          if json.loads(Path('upstream.json').read_text())['version'] != version or str(json.loads(Path(f'devices/{device}.json').read_text())['revision']) != revision:
+              sys.exit('Tag version or revision does not match build inputs')
+          print(device)
+          PYTAG
+          ) || exit 1
+          fi
           echo "matrix=$(python3 scripts/list_devices.py --only "$DEVICE")" >> "$GITHUB_OUTPUT"
       - run: python3 -m unittest discover -s tests -v
 
@@ -171,3 +187,27 @@ jobs:
           path: build-redacted.log
           if-no-files-found: ignore
           retention-days: 3
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: UNTESTED-${{ github.ref_name }}
+          path: release-assets
+      - name: Publish verified files as prerelease
+        working-directory: release-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          gh release create "$TAG" --verify-tag --prerelease --title "$TAG" \
+            --notes 'Experimenteller CPE510-Build; nur fuer die im Tag genannte Hardwareversion.' \
+            "$TAG-factory.bin" "$TAG-sysupgrade.bin" SHA256SUMS
